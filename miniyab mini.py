@@ -53,7 +53,7 @@ BATCH_EDGE_COLORS = [
 I18N = {
     "zh": {
         "app_title": "在线检测 SPC 与过程能力分析系统",
-        "app_subtitle": "单批堆叠分析与多批次对比分析并行工作台",
+        "app_subtitle": "单批堆叠分析与多批次对比分析并行工作台 By xu",
         "lang_label": "界面语言 / Language",
         "v1_badge": "模式 V1.0",
         "v1_card_title": "单批 / 多同表头批次纵向堆叠分析",
@@ -114,7 +114,7 @@ I18N = {
     },
     "en": {
         "app_title": "Online Inspection SPC & Process Capability System",
-        "app_subtitle": "Parallel Workbench for Single/Stacked Analysis and Multi-Batch Comparison",
+        "app_subtitle": "Parallel Workbench for Single/Stacked Analysis and Multi-Batch Comparison By xu",
         "lang_label": "Language / 界面语言",
         "v1_badge": "MODE V1.0",
         "v1_card_title": "Single / Stacked Same-Header Analysis",
