@@ -314,6 +314,28 @@ def t(key):
   return I18N.get(lang, I18N["zh"]).get(key, key)
 
 
+def _build_v1_titles_from_base(base_name, lang="zh"):
+  clean_base = str(base_name or "").strip()
+  return (
+      f"{clean_base} Process Capability Report",
+      f"{clean_base} Box Plot",
+      f"{clean_base} Time Series Plot",
+      f"{clean_base} Scatter Series Plot",
+      f"{clean_base} 均值趋势" if lang == "zh" else f"{clean_base} Row Mean Trend",
+  )
+
+
+def _build_v2_titles_from_base(base_name, lang="zh"):
+  clean_base = str(base_name or "").strip()
+  return (
+      f"{clean_base} Multi-Batch CPK Comparison",
+      f"{clean_base} Grouped Histogram",
+      f"{clean_base} 均值趋势对比" if lang == "zh" else f"{clean_base} Mean Trend Comparison",
+      f"{clean_base} Process Capability Report",
+      f"{clean_base} Box Plot",
+  )
+
+
 def render_selection_callout(body_html, available_groups=None, lang="zh"):
   badge_txt = (
       "请先手动选择分析项目" if lang == "zh" else "Select Target Groups First"
@@ -2602,12 +2624,26 @@ def run_v1_app():
       else {}
   )
 
+  confirmed_base_titles = st.session_state.setdefault(
+      "v1_confirmed_base_titles", {}
+  )
+
+  def _sync_v1_base_titles(target_list):
+    for pn in target_list:
+      dk = f"v1_base_title_draft_{pn}"
+      if dk in st.session_state:
+        val = str(st.session_state[dk]).strip()
+        confirmed_base_titles[pn] = val if val else pn
+      elif pn not in confirmed_base_titles:
+        confirmed_base_titles[pn] = pn
+
   if generate_clicked:
     st.session_state["v1_confirmed_projects"] = list(current_selected_non_empty)
     st.session_state["v1_confirmed_groups_snapshot"] = {
         p: list(proj_map.get(p, [])) for p in current_selected_non_empty
     }
     st.session_state["v1_selection_dirty"] = False
+    _sync_v1_base_titles(current_selected_non_empty)
     for p_name in current_selected_non_empty:
       p_key = f"{dataset_key}::{p_name}"
       if p_name in flat_spec_values:
@@ -2860,66 +2896,62 @@ def run_v1_app():
   ready_projects = list(project_bundles.keys())
   render_v1_header(stacked_banner)
 
-  def default_titles_for_project(p_name):
-    return (
-        f"{p_name} — Process Capability Report",
-        f"{p_name} — Box Plot",
-        f"{p_name} — Time Series Plot",
-        f"{p_name} — Scatter Series Plot",
-        f"{p_name}均值" if lang == "zh" else f"{p_name} — Row Mean Trend",
-    )
-
-  def ensure_project_title_keys(p_name):
-    d_cap, d_box, d_ts, d_sc, d_mean = default_titles_for_project(p_name)
-    k_cap = f"v1_t_cap_{dataset_key}_{p_name}"
-    k_box = f"v1_t_box_{dataset_key}_{p_name}"
-    k_ts = f"v1_t_ts_{dataset_key}_{p_name}"
-    k_sc = f"v1_t_sc_{dataset_key}_{p_name}"
-    k_mean = f"v1_t_mean_{dataset_key}_{p_name}"
-    st.session_state.setdefault(k_cap, d_cap)
-    st.session_state.setdefault(k_box, d_box)
-    st.session_state.setdefault(k_ts, d_ts)
-    st.session_state.setdefault(k_sc, d_sc)
-    st.session_state.setdefault(k_mean, d_mean)
-    return k_cap, k_box, k_ts, k_sc, k_mean
-
-  top_bar1, top_bar2 = st.columns([3.5, 1.2])
-  with top_bar1:
+  # ==================== 上方平铺：项目组统一自定义名称 + 常驻图表类别 ====================
+  top_title_col, top_border_col = st.columns([4.2, 1.0])
+  with top_title_col:
     with st.expander(
-        "自定义各项目图表主标题" if lang == "zh" else "Customize Chart Titles",
-        expanded=False,
+        "统一项目组名称（手动填好后点击生成/更新，常驻拼接图表类别）"
+        if lang == "zh"
+        else (
+            "Unified Group Names (Fill above & apply; chart category stays"
+            " attached)"
+        ),
+        expanded=True,
     ):
-      title_target_proj = st.selectbox(
-          "选择项目" if lang == "zh" else "Select Group",
-          options=ready_projects,
-          key=f"v1_title_proj_sel_{dataset_key}",
+      st.caption(
+          "同一项目组只需填一个名称，生成图像时自动拼接为：**自定义名称 + 图表类别**（留空则默认使用项目组名）。"
+          if lang == "zh"
+          else (
+              "Enter one unified name per group; charts always render as"
+              " **Custom Name + Chart Category**."
+          )
       )
-      k_cap, k_box, k_ts, k_sc, k_mean = ensure_project_title_keys(
-          title_target_proj
-      )
-      t_c1, t_c2 = st.columns(2)
-      t_c1.text_input("Capability Title", key=k_cap)
-      t_c2.text_input("Box Plot Title", key=k_box)
-      t_c3, t_c4 = st.columns(2)
-      t_c3.text_input("Time Series Title", key=k_ts)
-      t_c4.text_input("Scatter Series Title", key=k_sc)
-      st.text_input("Row Mean Title", key=k_mean)
+      n_cols_name = 2 if len(ready_projects) >= 2 else 1
+      name_grid = st.columns(n_cols_name)
+      for idx_p, p_name in enumerate(ready_projects):
+        draft_k = f"v1_base_title_draft_{p_name}"
+        if draft_k not in st.session_state:
+          st.session_state[draft_k] = confirmed_base_titles.get(p_name, p_name)
+        with name_grid[idx_p % n_cols_name]:
+          st.text_input(
+              f"{p_name} — 自定义名称" if lang == "zh" else f"{p_name} — Custom Name",
+              placeholder=p_name,
+              key=draft_k,
+          )
 
-  with top_bar2:
+      apply_v1_titles_clicked = st.button(
+          "确认名称并生成/更新图像" if lang == "zh" else "Apply Names & Update Charts",
+          key=f"v1_btn_apply_titles_{dataset_key}",
+          type="primary",
+      )
+      if apply_v1_titles_clicked:
+        _sync_v1_base_titles(ready_projects)
+        st.rerun()
+
+  with top_border_col:
     show_outer_border = st.checkbox(
         t("border_chk"), value=True, key=f"v1_show_border_{dataset_key}"
     )
 
+  for p_name in ready_projects:
+    if p_name not in confirmed_base_titles:
+      dk = f"v1_base_title_draft_{p_name}"
+      val = str(st.session_state.get(dk, "")).strip()
+      confirmed_base_titles[p_name] = val if val else p_name
+
   def get_project_titles(p_name):
-    d_cap, d_box, d_ts, d_sc, d_mean = default_titles_for_project(p_name)
-    k_cap, k_box, k_ts, k_sc, k_mean = ensure_project_title_keys(p_name)
-    return (
-        str(st.session_state.get(k_cap, "")).strip() or d_cap,
-        str(st.session_state.get(k_box, "")).strip() or d_box,
-        str(st.session_state.get(k_ts, "")).strip() or d_ts,
-        str(st.session_state.get(k_sc, "")).strip() or d_sc,
-        str(st.session_state.get(k_mean, "")).strip() or d_mean,
-    )
+    base_n = str(confirmed_base_titles.get(p_name, p_name)).strip() or p_name
+    return _build_v1_titles_from_base(base_n, lang=lang)
 
   ASPECT_OPTIONS = ["4 : 3", "3 : 2", "16 : 9", "2.2 : 1", "Custom"]
 
@@ -2985,7 +3017,10 @@ def run_v1_app():
     zip_state_key = f"v1_zip_bytes_{dataset_key}"
     zip_sig_key = f"v1_zip_sig_{dataset_key}"
     cur_zip_sig = (
-        "|".join(f"{pn}:{project_bundles[pn]['fp']}" for pn in ready_projects)
+        "|".join(
+            f"{pn}:{project_bundles[pn]['fp']}:{confirmed_base_titles.get(pn, pn)}"
+            for pn in ready_projects
+        )
         + f"|border={show_outer_border}|lang={lang}"
     )
     if st.button(t("zip_btn_v1"), key=f"v1_prep_zip_{dataset_key}"):
@@ -3657,12 +3692,26 @@ def run_v2_app():
       else {}
   )
 
+  confirmed_v2_base_titles = st.session_state.setdefault(
+      "v2_confirmed_base_titles", {}
+  )
+
+  def _sync_v2_base_titles(target_list):
+    for pn in target_list:
+      dk = f"v2_base_title_draft_{pn}"
+      if dk in st.session_state:
+        val = str(st.session_state[dk]).strip()
+        confirmed_v2_base_titles[pn] = val if val else pn
+      elif pn not in confirmed_v2_base_titles:
+        confirmed_v2_base_titles[pn] = pn
+
   if generate_clicked:
     st.session_state["v2_confirmed_projects"] = list(current_selected_non_empty)
     st.session_state["v2_confirmed_groups_snapshot"] = {
         p: list(proj_map.get(p, [])) for p in current_selected_non_empty
     }
     st.session_state["v2_selection_dirty"] = False
+    _sync_v2_base_titles(current_selected_non_empty)
     for p_name in current_selected_non_empty:
       p_key = f"{dataset_key}::{p_name}"
       if p_name in flat_spec_values:
@@ -4006,58 +4055,47 @@ def run_v2_app():
   batch_labels_all = tuple(b["label"] for b in batch_entries)
   render_v2_header()
 
-  top_bar1, top_bar2 = st.columns([3.5, 1.2])
+  top_bar1, top_bar2 = st.columns([4.2, 1.0])
   with top_bar1:
     with st.expander(
-        "自定义对比图主标题" if lang == "zh" else "Customize Chart Titles",
-        expanded=False,
+        "统一项目组名称（手动填好后点击生成/更新，常驻拼接图表类别）"
+        if lang == "zh"
+        else (
+            "Unified Group Names (Fill above & apply; chart category stays"
+            " attached)"
+        ),
+        expanded=True,
     ):
-      title_proj_sel = st.selectbox(
-          "选择项目" if lang == "zh" else "Select Group",
-          options=ready_projects,
-          key=f"v2_t_proj_{dataset_key}",
-      )
-      k_cmp = f"v2_t_cmp_{dataset_key}_{title_proj_sel}"
-      k_hist = f"v2_t_hist_{dataset_key}_{title_proj_sel}"
-      k_mean = f"v2_t_mean_{dataset_key}_{title_proj_sel}"
-      k_cap = f"v2_t_cap_{dataset_key}_{title_proj_sel}"
-      k_box = f"v2_t_box_{dataset_key}_{title_proj_sel}"
-
-      st.session_state.setdefault(
-          k_cmp,
-          f"{title_proj_sel} — 多批次过程分布与 CPK 对比"
-          if lang == "zh"
-          else f"{title_proj_sel} — Multi-Batch CPK Comparison",
-      )
-      st.session_state.setdefault(
-          k_hist,
-          f"{title_proj_sel} — 多批次含组直方图"
-          if lang == "zh"
-          else f"{title_proj_sel} — Grouped Histogram",
-      )
-      st.session_state.setdefault(
-          k_mean,
-          f"{title_proj_sel}均值对比"
-          if lang == "zh"
-          else f"{title_proj_sel} — Mean Trend Comparison",
-      )
-      st.session_state.setdefault(
-          k_cap, f"{title_proj_sel} — Process Capability Report"
-      )
-      st.session_state.setdefault(k_box, f"{title_proj_sel} — Box Plot")
-
-      c_t1, c_t2 = st.columns(2)
-      c_t1.text_input("Comparison Title", key=k_cmp)
-      c_t2.text_input("Histogram Title", key=k_hist)
-      c_t3, c_t4 = st.columns(2)
-      c_t3.text_input("Mean Trend Title", key=k_mean)
-      c_t4.text_input("Capability Title Prefix", key=k_cap)
-      st.text_input("Box Plot Title Prefix", key=k_box)
+      n_cols_v2 = 2 if len(ready_projects) >= 2 else 1
+      grid_v2 = st.columns(n_cols_v2)
+      for idx_p, p_name in enumerate(ready_projects):
+        dk = f"v2_base_title_draft_{p_name}"
+        if dk not in st.session_state:
+          st.session_state[dk] = confirmed_v2_base_titles.get(p_name, p_name)
+        with grid_v2[idx_p % n_cols_v2]:
+          st.text_input(
+              f"{p_name} — 自定义名称" if lang == "zh" else f"{p_name} — Custom Name",
+              placeholder=p_name,
+              key=dk,
+          )
+      if st.button(
+          "确认名称并生成/更新图像" if lang == "zh" else "Apply Names & Update Charts",
+          key=f"v2_btn_apply_titles_{dataset_key}",
+          type="primary",
+      ):
+        _sync_v2_base_titles(ready_projects)
+        st.rerun()
 
   with top_bar2:
     show_outer_border = st.checkbox(
         t("border_chk"), value=True, key=f"v2_show_border_{dataset_key}"
     )
+
+  for p_name in ready_projects:
+    if p_name not in confirmed_v2_base_titles:
+      dk = f"v2_base_title_draft_{p_name}"
+      val = str(st.session_state.get(dk, "")).strip()
+      confirmed_v2_base_titles[p_name] = val if val else p_name
 
   cmp_rows = []
   for p_name in ready_projects:
@@ -4087,7 +4125,7 @@ def run_v2_app():
   v2_zip_sig_key = f"v2_zip_sig_{dataset_key}"
   v2_cur_zip_sig = (
       "|".join(
-          f"{pn}:{','.join(bundles_by_project[pn][bl]['fp'] for bl in bundles_by_project[pn])}"
+          f"{pn}:{','.join(bundles_by_project[pn][bl]['fp'] for bl in bundles_by_project[pn])}:{confirmed_v2_base_titles.get(pn, pn)}"
           for pn in ready_projects
       )
       + f"|border={show_outer_border}|lang={lang}"
@@ -4097,15 +4135,9 @@ def run_v2_app():
     with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
       for p_name in ready_projects:
         safe_p = re.sub(r'[\\/*?:"<>|]', "_", p_name)
-        t_cmp = str(
-            st.session_state.get(
-                f"v2_t_cmp_{dataset_key}_{p_name}", f"{p_name} — Compare"
-            )
-        )
-        t_hist_z = str(
-            st.session_state.get(
-                f"v2_t_hist_{dataset_key}_{p_name}", f"{p_name} — Histogram"
-            )
+        base_n = str(confirmed_v2_base_titles.get(p_name, p_name)).strip() or p_name
+        t_cmp, t_hist_z, _, t_cap_pref, _ = _build_v2_titles_from_base(
+            base_n, lang=lang
         )
         zf.writestr(
             f"{safe_p}/{safe_p}_Compare.png",
@@ -4138,7 +4170,7 @@ def run_v2_app():
               cached_capability_png(
                   b_obj["fp"],
                   b_obj,
-                  f"{p_name} [{b_lbl}] — Process Capability Report",
+                  f"{t_cap_pref} [{b_lbl}]",
                   9.6,
                   7.2,
                   show_outer_border,
@@ -4167,54 +4199,9 @@ def run_v2_app():
           lbl for lbl in batch_labels_all if lbl in p_batch_map
       ]
       safe_p = re.sub(r'[\\/*?:"<>|]', "_", p_name)
-
-      t_cmp_default = (
-          f"{p_name} — 多批次过程分布与 CPK 对比"
-          if lang == "zh"
-          else f"{p_name} — Multi-Batch CPK Comparison"
-      )
-      t_hist_default = (
-          f"{p_name} — 多批次含组直方图"
-          if lang == "zh"
-          else f"{p_name} — Grouped Histogram"
-      )
-      t_cap_default = f"{p_name} — Process Capability Report"
-      t_box_default = f"{p_name} — Box Plot"
-      t_mean_default = (
-          f"{p_name}均值对比"
-          if lang == "zh"
-          else f"{p_name} — Mean Trend Comparison"
-      )
-
-      t_cmp = (
-          str(
-              st.session_state.get(f"v2_t_cmp_{dataset_key}_{p_name}", "")
-          ).strip()
-          or t_cmp_default
-      )
-      t_hist = (
-          str(
-              st.session_state.get(f"v2_t_hist_{dataset_key}_{p_name}", "")
-          ).strip()
-          or t_hist_default
-      )
-      t_cap_prefix = (
-          str(
-              st.session_state.get(f"v2_t_cap_{dataset_key}_{p_name}", "")
-          ).strip()
-          or t_cap_default
-      )
-      t_box_prefix = (
-          str(
-              st.session_state.get(f"v2_t_box_{dataset_key}_{p_name}", "")
-          ).strip()
-          or t_box_default
-      )
-      t_mean_title = (
-          str(
-              st.session_state.get(f"v2_t_mean_{dataset_key}_{p_name}", "")
-          ).strip()
-          or t_mean_default
+      base_n = str(confirmed_v2_base_titles.get(p_name, p_name)).strip() or p_name
+      t_cmp, t_hist, t_mean_title, t_cap_prefix, t_box_prefix = (
+          _build_v2_titles_from_base(base_n, lang=lang)
       )
 
       sub_cmp, sub_single, sub_data = st.tabs([
