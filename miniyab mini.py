@@ -852,7 +852,7 @@ def save_fig_with_border(fig, show_outer_border=True, use_tight=False):
         fig.canvas.draw()
         renderer = getattr(fig.canvas, "get_renderer", lambda: None)()
         fig_w_in, fig_h_in = fig.get_size_inches()
-        pad_in = 0.12
+        pad_in = 0.14
         if renderer is not None:
           bbox_in = fig.get_tightbbox(renderer)
           if (
@@ -883,7 +883,7 @@ def save_fig_with_border(fig, show_outer_border=True, use_tight=False):
         )
       else:
         fig.savefig(
-            buf, format="png", dpi=170, bbox_inches="tight", pad_inches=0.12
+            buf, format="png", dpi=170, bbox_inches="tight", pad_inches=0.14
         )
     else:
       if show_outer_border:
@@ -933,8 +933,8 @@ def _inject_global_ui_polish():
       """
         <style>
         .block-container {
-            padding-top: 1.5rem;
-            padding-bottom: 2.2rem;
+            padding-top: 1.35rem;
+            padding-bottom: 2.0rem;
         }
         .mode-card-equal {
             border: 1px solid rgba(148, 163, 184, 0.28);
@@ -982,6 +982,22 @@ def _inject_global_ui_polish():
             padding-left: 18px;
             margin: 0;
             opacity: 0.9;
+        }
+        .v2-section-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 6px 0 8px 0;
+            margin-bottom: 10px;
+            border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+        }
+        .v2-section-title {
+            font-size: 14px;
+            font-weight: 700;
+        }
+        .v2-section-meta {
+            font-size: 12.5px;
+            opacity: 0.85;
         }
         </style>
         """,
@@ -1379,7 +1395,7 @@ def cached_box_png(
       showfliers=show_outliers,
       widths=box_width,
       boxprops=dict(facecolor="#78A2CC", edgecolor="#2B4C7E", linewidth=1.0),
-      medianprops=dict(color="#111827", linewidth=0.95),
+      medianprops=dict(color="#111827", linewidth=1.0),
       whiskerprops=dict(color="#2B4C7E", linewidth=1.0),
       capprops=dict(color="#2B4C7E", linewidth=1.0),
   )
@@ -1472,9 +1488,9 @@ def cached_box_png(
 
   ax.set_title(
       title_str,
-      fontsize=max(13.0, 15.0 * width_scale),
+      fontsize=max(13.0, 14.8 * width_scale),
       fontweight="bold",
-      pad=13,
+      pad=12,
       fontproperties=FONT_PROP,
   )
   ax.set_ylabel("Value", fontsize=11.0, color="#374151")
@@ -1714,7 +1730,6 @@ def cached_row_mean_png(
     show_outer_border,
     lang="zh",
 ):
-  """严格对标 Excel 默认折线图视觉规范的均值图：无图内四周线框、克制字号与留白"""
   fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=170)
   fig.patch.set_facecolor("white")
   ax.set_facecolor("white")
@@ -1865,8 +1880,9 @@ def cached_row_mean_png(
   return save_fig_with_border(fig, show_outer_border, use_tight=True)
 
 
+# ==================== V2.0 专属绘图函数 ====================
 @st.cache_data(show_spinner=False)
-def cached_grouped_histogram_png(
+def cached_v2_grouped_histogram_png(
     batch_labels_all,
     p_batch_dict,
     title_str,
@@ -1875,6 +1891,9 @@ def cached_grouped_histogram_png(
     show_normal_fit,
     show_spec_lines,
     show_outer_border,
+    x_mode_opt="Auto",
+    xmin_val=None,
+    xmax_val=None,
     lang="zh",
 ):
   active_labels = [lbl for lbl in batch_labels_all if lbl in p_batch_dict]
@@ -1887,45 +1906,60 @@ def cached_grouped_histogram_png(
   all_concat = np.concatenate(
       [p_batch_dict[lbl]["all_valid_vals"] for lbl in active_labels]
   )
-  x_min_d, x_max_d = float(np.min(all_concat)), float(np.max(all_concat))
-  if x_max_d <= x_min_d:
-    x_max_d = x_min_d + 1.0
+  use_manual_x = (
+      "Manual" in str(x_mode_opt)
+      and xmin_val is not None
+      and xmax_val is not None
+      and float(xmin_val) < float(xmax_val)
+  )
+
+  if use_manual_x:
+    x_min_d, x_max_d = float(xmin_val), float(xmax_val)
+  else:
+    x_min_d, x_max_d = float(np.min(all_concat)), float(np.max(all_concat))
+    if x_max_d <= x_min_d:
+      x_max_d = x_min_d + 1.0
+
   bin_edges = np.linspace(x_min_d, x_max_d, int(bins_num) + 1)
   bin_width = bin_edges[1] - bin_edges[0]
   is_density = "Density" in y_metric or "密度" in y_metric
 
   max_y_val = 1.0
-  x_curve = np.linspace(
-      min(x_min_d, p_lsl if show_spec_lines else x_min_d) - 0.5 * bin_width,
-      max(x_max_d, p_usl if show_spec_lines else x_max_d) + 0.5 * bin_width,
-      400,
-  )
+  x_curve = np.linspace(x_min_d, x_max_d, 400)
 
   for idx, lbl in enumerate(active_labels):
     b = p_batch_dict[lbl]
-    vals = b["all_valid_vals"]
+    vals_raw = b["all_valid_vals"]
+    vals_in = (
+        vals_raw[(vals_raw >= x_min_d) & (vals_raw <= x_max_d)]
+        if use_manual_x
+        else vals_raw
+    )
+    vals_plot = vals_in if len(vals_in) >= 1 else vals_raw
     col_fill = BATCH_COLORS[idx % len(BATCH_COLORS)]
     col_edge = BATCH_EDGE_COLORS[idx % len(BATCH_EDGE_COLORS)]
 
     counts_arr, _, _ = ax.hist(
-        vals,
+        vals_plot,
         bins=bin_edges,
         density=is_density,
         color=col_fill,
         edgecolor=col_edge,
         linewidth=0.8,
         alpha=0.46,
-        label=f"{lbl} (N={len(vals)}, μ={b['sample_mean']:.3f})",
+        label=f"{lbl} (N={len(vals_raw)}, μ={b['sample_mean']:.3f})",
     )
     if len(counts_arr) > 0:
       max_y_val = max(max_y_val, float(np.max(counts_arr)))
 
-    if show_normal_fit and len(vals) >= 2:
-      mu_v = float(np.mean(vals))
-      sd_v = float(np.std(vals, ddof=1))
+    if show_normal_fit and len(vals_raw) >= 2:
+      mu_v = float(np.mean(vals_raw))
+      sd_v = float(np.std(vals_raw, ddof=1))
       if sd_v > 1e-12:
         pdf_y = stats.norm.pdf(x_curve, mu_v, sd_v)
-        curve_y = pdf_y if is_density else pdf_y * len(vals) * bin_width
+        curve_y = (
+            pdf_y if is_density else pdf_y * len(vals_plot) * bin_width
+        )
         max_y_val = max(max_y_val, float(np.max(curve_y)))
         fit_tag = "正态拟合" if lang == "zh" else "Normal Fit"
         ax.plot(
@@ -1939,20 +1973,24 @@ def cached_grouped_histogram_png(
         )
 
   if show_spec_lines:
-    ax.axvline(
-        p_lsl, color="#DC2626", ls="--", lw=1.2, label=f"LSL ({p_lsl})"
-    )
-    ax.axvline(
-        p_target,
-        color="#16A34A",
-        ls="-.",
-        lw=1.1,
-        label=f"Target ({p_target})",
-    )
-    ax.axvline(
-        p_usl, color="#DC2626", ls="--", lw=1.2, label=f"USL ({p_usl})"
-    )
+    if x_min_d <= p_lsl <= x_max_d:
+      ax.axvline(
+          p_lsl, color="#DC2626", ls="--", lw=1.2, label=f"LSL ({p_lsl})"
+      )
+    if x_min_d <= p_target <= x_max_d:
+      ax.axvline(
+          p_target,
+          color="#16A34A",
+          ls="-.",
+          lw=1.1,
+          label=f"Target ({p_target})",
+      )
+    if x_min_d <= p_usl <= x_max_d:
+      ax.axvline(
+          p_usl, color="#DC2626", ls="--", lw=1.2, label=f"USL ({p_usl})"
+      )
 
+  ax.set_xlim(x_min_d, x_max_d)
   ax.set_ylim(0, max_y_val * 1.12)
   ax.set_title(
       title_str,
@@ -1992,7 +2030,7 @@ def cached_grouped_histogram_png(
 
 
 @st.cache_data(show_spinner=False)
-def cached_multi_batch_comparison_png(
+def cached_v2_multi_batch_comparison_png(
     batch_labels_all, p_batch_dict, title_str, show_outer_border, lang="zh"
 ):
   active_labels = [lbl for lbl in batch_labels_all if lbl in p_batch_dict]
@@ -2179,7 +2217,7 @@ def cached_multi_batch_comparison_png(
 
 
 @st.cache_data(show_spinner=False)
-def cached_multi_batch_mean_trend_png(
+def cached_v2_multi_batch_mean_trend_png(
     batch_labels_all, p_batch_dict, title_str, show_outer_border, lang="zh"
 ):
   active_labels = [lbl for lbl in batch_labels_all if lbl in p_batch_dict]
@@ -2264,14 +2302,13 @@ def _render_flat_spec_editor(
     lang="zh",
 ):
   st.caption(t("spec_tip"))
-  if st.button(
+  st.button(
       t("reest_btn"),
       key=f"{prefix_tag}_btn_reest_all_{dataset_key}",
       on_click=reest_callback,
       args=reest_args_builder(projects_list),
       use_container_width=True,
-  ):
-    pass
+  )
 
   widget_refs = {}
   validation_errors = []
@@ -2320,6 +2357,48 @@ def _render_flat_spec_editor(
     st.warning(err_msg)
 
   return widget_refs
+
+
+# ==================== 平铺式项目名称栏（无下拉折叠框，参照 V1.0） ====================
+def _render_flat_group_names_panel(
+    ready_projects,
+    confirmed_dict,
+    sync_callback,
+    btn_key,
+    dataset_key,
+    lang="zh",
+):
+  st.markdown(
+      "#### " + ("项目组图表名称设定" if lang == "zh" else "Group Chart Titles")
+  )
+  st.caption(
+      "每个项目组只需填一个名称，生成图像时自动拼接为：**自定义名称 + 图表类别**（留空则默认使用项目组名）。"
+      if lang == "zh"
+      else (
+          "Enter one name per group; charts always render as **Custom Name +"
+          " Chart Category**."
+      )
+  )
+  n_cols = 2 if len(ready_projects) >= 2 else 1
+  grid = st.columns(n_cols)
+  for idx_p, p_name in enumerate(ready_projects):
+    dk = f"{btn_key}_draft_{p_name}"
+    if dk not in st.session_state:
+      st.session_state[dk] = confirmed_dict.get(p_name, p_name)
+    with grid[idx_p % n_cols]:
+      st.text_input(
+          f"{p_name} — 自定义名称" if lang == "zh" else f"{p_name} — Custom Name",
+          placeholder=p_name,
+          key=dk,
+      )
+
+  if st.button(
+      "确认名称并生成/更新图像" if lang == "zh" else "Apply Names & Update Charts",
+      key=f"{btn_key}_apply_{dataset_key}",
+      type="primary",
+  ):
+    sync_callback(ready_projects)
+    st.rerun()
 
 
 # ==============================================================================
@@ -2896,48 +2975,16 @@ def run_v1_app():
   ready_projects = list(project_bundles.keys())
   render_v1_header(stacked_banner)
 
-  # ==================== 上方平铺：项目组统一自定义名称 + 常驻图表类别 ====================
-  top_title_col, top_border_col = st.columns([4.2, 1.0])
+  top_title_col, top_border_col = st.columns([4.4, 1.0])
   with top_title_col:
-    with st.expander(
-        "统一项目组名称（手动填好后点击生成/更新，常驻拼接图表类别）"
-        if lang == "zh"
-        else (
-            "Unified Group Names (Fill above & apply; chart category stays"
-            " attached)"
-        ),
-        expanded=True,
-    ):
-      st.caption(
-          "同一项目组只需填一个名称，生成图像时自动拼接为：**自定义名称 + 图表类别**（留空则默认使用项目组名）。"
-          if lang == "zh"
-          else (
-              "Enter one unified name per group; charts always render as"
-              " **Custom Name + Chart Category**."
-          )
-      )
-      n_cols_name = 2 if len(ready_projects) >= 2 else 1
-      name_grid = st.columns(n_cols_name)
-      for idx_p, p_name in enumerate(ready_projects):
-        draft_k = f"v1_base_title_draft_{p_name}"
-        if draft_k not in st.session_state:
-          st.session_state[draft_k] = confirmed_base_titles.get(p_name, p_name)
-        with name_grid[idx_p % n_cols_name]:
-          st.text_input(
-              f"{p_name} — 自定义名称" if lang == "zh" else f"{p_name} — Custom Name",
-              placeholder=p_name,
-              key=draft_k,
-          )
-
-      apply_v1_titles_clicked = st.button(
-          "确认名称并生成/更新图像" if lang == "zh" else "Apply Names & Update Charts",
-          key=f"v1_btn_apply_titles_{dataset_key}",
-          type="primary",
-      )
-      if apply_v1_titles_clicked:
-        _sync_v1_base_titles(ready_projects)
-        st.rerun()
-
+    _render_flat_group_names_panel(
+        ready_projects=ready_projects,
+        confirmed_dict=confirmed_base_titles,
+        sync_callback=_sync_v1_base_titles,
+        btn_key="v1_base_title",
+        dataset_key=dataset_key,
+        lang=lang,
+    )
   with top_border_col:
     show_outer_border = st.checkbox(
         t("border_chk"), value=True, key=f"v1_show_border_{dataset_key}"
@@ -3416,8 +3463,175 @@ def run_v1_app():
 
 
 # ==============================================================================
-#                               版本 2.0：多批次对比分析
+#                    版本 2.0：多批次对比分析
 # ==============================================================================
+@st.cache_data(show_spinner=False)
+def _v2_prepare_clean_raw_df(raw_sheet_df):
+  df_w = raw_sheet_df.dropna(how="all").reset_index(drop=True).copy()
+  if df_w.empty:
+    return None, []
+  df_w.insert(0, "Row_Index", np.arange(1, len(df_w) + 1))
+  num_cols = []
+  for col in df_w.columns:
+    if col == "Row_Index":
+      continue
+    converted = pd.to_numeric(df_w[col], errors="coerce")
+    non_null = df_w[col].notna().sum()
+    if non_null > 0 and converted.notna().sum() / non_null >= 0.3:
+      df_w[col] = converted
+      num_cols.append(col)
+  return df_w, num_cols
+
+
+def _v2_compute_recommended_spec_multi(b_list, cols_sel, s_info):
+  all_pieces = []
+  for b in b_list:
+    valid_cols = [c for c in cols_sel if c in b["df_raw"].columns]
+    if valid_cols:
+      arr = b["df_raw"][valid_cols].to_numpy(dtype=float)
+      vv = arr[~np.isnan(arr)]
+      if len(vv) > 0:
+        all_pieces.append(vv)
+
+  if all_pieces:
+    valid_v = np.concatenate(all_pieces)
+    mid = float(np.median(valid_v))
+    mad = float(np.median(np.abs(valid_v - mid)))
+    robust_std = mad * 1.4826 if mad > 0 else float(np.std(valid_v, ddof=1))
+    half_tol = max(round(robust_std * 4.5, 4), 0.2) if robust_std > 0 else 1.0
+  else:
+    mid, half_tol = 0.0, 1.0
+
+  rec_lsl = (
+      s_info["lsl"] if s_info["lsl"] is not None else round(mid - half_tol, 4)
+  )
+  rec_usl = (
+      s_info["usl"] if s_info["usl"] is not None else round(mid + half_tol, 4)
+  )
+  if s_info["target"] is not None:
+    rec_target = s_info["target"]
+  elif s_info["lsl"] is not None and s_info["usl"] is not None:
+    rec_target = round((s_info["lsl"] + s_info["usl"]) / 2.0, 4)
+  else:
+    rec_target = round(mid, 4)
+  if rec_lsl >= rec_usl:
+    rec_lsl, rec_usl = round(mid - 1.0, 4), round(mid + 1.0, 4)
+  return float(rec_lsl), float(rec_target), float(rec_usl)
+
+
+def _v2_build_project_bundles(
+    batch_entries,
+    confirmed_projects,
+    proj_map,
+    specs_map,
+    dataset_key,
+    spike_mode,
+    spike_param_val,
+    spike_action,
+    pt_min_val,
+    pt_max_val,
+    exclude_ranges_str,
+    filter_mode,
+    custom_min,
+    custom_max,
+    sample_range_mode,
+    custom_seq_start,
+    custom_seq_end,
+    enable_sigma_tuning,
+    sigma_target_proj,
+    sigma_target_batch,
+    center_align_pct,
+    tuning_mode,
+    manual_target_sigma,
+    target_cpk_goal,
+):
+  bundles_by_project = {}
+  for p_name in confirmed_projects:
+    pk = f"{dataset_key}::{p_name}"
+    sp = specs_map[pk]
+    if sp["lsl"] >= sp["usl"]:
+      continue
+
+    stage1_map = {}
+    for b_entry in batch_entries:
+      pre = cached_prefilter_v2_batch(
+          b_entry["df_raw"],
+          b_entry["label"],
+          tuple(proj_map[p_name]),
+          sp["lsl"],
+          sp["target"],
+          sp["usl"],
+          spike_mode,
+          float(spike_param_val),
+          spike_action,
+          pt_min_val,
+          pt_max_val,
+          exclude_ranges_str,
+          filter_mode,
+          custom_min,
+          custom_max,
+      )
+      if pre is not None:
+        stage1_map[b_entry["label"]] = pre
+
+    if not stage1_map:
+      continue
+
+    min_valid_len = min(len(v["df_clean"]) for v in stage1_map.values())
+    p_batch_map = {}
+    for b_lbl, pre in stage1_map.items():
+      df_c_sub = pre["df_clean"].copy()
+      n_cur = len(df_c_sub)
+
+      if sample_range_mode == "对齐最短批次样本数（截断到 Min N）":
+        keep_mask = np.arange(n_cur) < min_valid_len
+      elif sample_range_mode == "自定义有效样本序号区间 (Start..End)":
+        seq_1based = np.arange(1, n_cur + 1)
+        keep_mask = (seq_1based >= custom_seq_start) & (
+            seq_1based <= custom_seq_end
+        )
+      else:
+        keep_mask = np.ones(n_cur, dtype=bool)
+
+      df_c_final = df_c_sub[keep_mask].copy().reset_index(drop=True)
+      df_r_extra = df_c_sub[~keep_mask].drop(
+          columns=["_Row_Mean_"], errors="ignore"
+      )
+      df_r_final = pd.concat([pre["df_removed"], df_r_extra], ignore_index=True)
+
+      proj_match = (
+          sigma_target_proj == "全部已选项目" or sigma_target_proj == p_name
+      )
+      batch_match = (sigma_target_batch == "全部对比批次") or (
+          sigma_target_batch == b_lbl
+      )
+      apply_tun_b = bool(enable_sigma_tuning and proj_match and batch_match)
+
+      b_obj = _compute_spc_metrics_from_clean(
+          df_c_final,
+          df_r_final,
+          pre["masked_cells"],
+          pre["valid_cols"],
+          sp["lsl"],
+          sp["target"],
+          sp["usl"],
+          apply_tun_b,
+          int(center_align_pct),
+          tuning_mode,
+          manual_target_sigma,
+          float(target_cpk_goal),
+          extra_meta={"batch_label": b_lbl},
+      )
+      if b_obj is not None:
+        b_obj["fp"] = _bundle_fingerprint(b_obj)
+        p_batch_map[b_lbl] = b_obj
+
+    if p_batch_map:
+      bundles_by_project[p_name] = p_batch_map
+
+  return bundles_by_project
+
+
 def run_v2_app():
   render_sidebar_mode_switcher("v2")
   lang = st.session_state.get("ui_lang", "zh")
@@ -3431,23 +3645,6 @@ def run_v2_app():
     )
     st.title(t("app_title"))
     st.caption("Created by xu")
-
-  @st.cache_data(show_spinner=False)
-  def prepare_clean_raw_df(raw_sheet_df):
-    df_w = raw_sheet_df.dropna(how="all").reset_index(drop=True).copy()
-    if df_w.empty:
-      return None, []
-    df_w.insert(0, "Row_Index", np.arange(1, len(df_w) + 1))
-    num_cols = []
-    for col in df_w.columns:
-      if col == "Row_Index":
-        continue
-      converted = pd.to_numeric(df_w[col], errors="coerce")
-      non_null = df_w[col].notna().sum()
-      if non_null > 0 and converted.notna().sum() / non_null >= 0.3:
-        df_w[col] = converted
-        num_cols.append(col)
-    return df_w, num_cols
 
   st.sidebar.header(t("sec1_v2"))
   uploaded_files = st.sidebar.file_uploader(
@@ -3479,7 +3676,7 @@ def run_v2_app():
         index=0,
         key=f"v2_sheet_{f_idx}_{up_file.name}",
     )
-    df_clean_raw, num_cols = prepare_clean_raw_df(s_dict[chosen_sheet])
+    df_clean_raw, num_cols = _v2_prepare_clean_raw_df(s_dict[chosen_sheet])
     if df_clean_raw is None or not num_cols:
       st.error(
           f"[{up_file.name} - {chosen_sheet}] No numeric columns found."
@@ -3604,49 +3801,12 @@ def run_v2_app():
   ):
     st.session_state["v2_selection_dirty"] = True
 
-  def compute_recommended_spec_multi(b_list, cols_sel, s_info):
-    all_pieces = []
-    for b in b_list:
-      valid_cols = [c for c in cols_sel if c in b["df_raw"].columns]
-      if valid_cols:
-        arr = b["df_raw"][valid_cols].to_numpy(dtype=float)
-        vv = arr[~np.isnan(arr)]
-        if len(vv) > 0:
-          all_pieces.append(vv)
-
-    if all_pieces:
-      valid_v = np.concatenate(all_pieces)
-      mid = float(np.median(valid_v))
-      mad = float(np.median(np.abs(valid_v - mid)))
-      robust_std = mad * 1.4826 if mad > 0 else float(np.std(valid_v, ddof=1))
-      half_tol = (
-          max(round(robust_std * 4.5, 4), 0.2) if robust_std > 0 else 1.0
-      )
-    else:
-      mid, half_tol = 0.0, 1.0
-
-    rec_lsl = (
-        s_info["lsl"] if s_info["lsl"] is not None else round(mid - half_tol, 4)
-    )
-    rec_usl = (
-        s_info["usl"] if s_info["usl"] is not None else round(mid + half_tol, 4)
-    )
-    if s_info["target"] is not None:
-      rec_target = s_info["target"]
-    elif s_info["lsl"] is not None and s_info["usl"] is not None:
-      rec_target = round((s_info["lsl"] + s_info["usl"]) / 2.0, 4)
-    else:
-      rec_target = round(mid, 4)
-    if rec_lsl >= rec_usl:
-      rec_lsl, rec_usl = round(mid - 1.0, 4), round(mid + 1.0, 4)
-    return float(rec_lsl), float(rec_target), float(rec_usl)
-
   specs_map = st.session_state.setdefault("v2_project_specs_map", {})
 
   for p_name in current_selected_non_empty:
     p_key = f"{dataset_key}::{p_name}"
     if p_key not in specs_map:
-      rl, rt, ru = compute_recommended_spec_multi(
+      rl, rt, ru = _v2_compute_recommended_spec_multi(
           batch_entries, proj_map[p_name], merged_spec_info
       )
       specs_map[p_key] = {"lsl": rl, "target": rt, "usl": ru}
@@ -3656,7 +3816,7 @@ def run_v2_app():
   ):
     for pn in p_names_list:
       pk = f"{ds_k}::{pn}"
-      rl, rt, ru = compute_recommended_spec_multi(
+      rl, rt, ru = _v2_compute_recommended_spec_multi(
           b_list_ref, p_map_ref[pn], sp_ref
       )
       specs_map[pk] = {"lsl": rl, "target": rt, "usl": ru}
@@ -3963,89 +4123,32 @@ def run_v2_app():
           key=f"v2_tgt_cpk_{dataset_key}",
       )
 
-  bundles_by_project = {}
-  for p_name in confirmed_projects:
-    pk = f"{dataset_key}::{p_name}"
-    sp = specs_map[pk]
-    if sp["lsl"] >= sp["usl"]:
-      continue
-
-    stage1_map = {}
-    for b_entry in batch_entries:
-      pre = cached_prefilter_v2_batch(
-          b_entry["df_raw"],
-          b_entry["label"],
-          tuple(proj_map[p_name]),
-          sp["lsl"],
-          sp["target"],
-          sp["usl"],
-          spike_mode,
-          float(spike_param_val),
-          spike_action,
-          pt_min_val,
-          pt_max_val,
-          exclude_ranges_str,
-          filter_mode,
-          custom_min,
-          custom_max,
-      )
-      if pre is not None:
-        stage1_map[b_entry["label"]] = pre
-
-    if not stage1_map:
-      continue
-
-    min_valid_len = min(len(v["df_clean"]) for v in stage1_map.values())
-    p_batch_map = {}
-    for b_lbl, pre in stage1_map.items():
-      df_c_sub = pre["df_clean"].copy()
-      n_cur = len(df_c_sub)
-
-      if sample_range_mode == "对齐最短批次样本数（截断到 Min N）":
-        keep_mask = np.arange(n_cur) < min_valid_len
-      elif sample_range_mode == "自定义有效样本序号区间 (Start..End)":
-        seq_1based = np.arange(1, n_cur + 1)
-        keep_mask = (seq_1based >= custom_seq_start) & (
-            seq_1based <= custom_seq_end
-        )
-      else:
-        keep_mask = np.ones(n_cur, dtype=bool)
-
-      df_c_final = df_c_sub[keep_mask].copy().reset_index(drop=True)
-      df_r_extra = df_c_sub[~keep_mask].drop(
-          columns=["_Row_Mean_"], errors="ignore"
-      )
-      df_r_final = pd.concat([pre["df_removed"], df_r_extra], ignore_index=True)
-
-      proj_match = (
-          sigma_target_proj == "全部已选项目" or sigma_target_proj == p_name
-      )
-      batch_match = (sigma_target_batch == "全部对比批次") or (
-          sigma_target_batch == b_lbl
-      )
-      apply_tun_b = bool(enable_sigma_tuning and proj_match and batch_match)
-
-      b_obj = _compute_spc_metrics_from_clean(
-          df_c_final,
-          df_r_final,
-          pre["masked_cells"],
-          pre["valid_cols"],
-          sp["lsl"],
-          sp["target"],
-          sp["usl"],
-          apply_tun_b,
-          int(center_align_pct),
-          tuning_mode,
-          manual_target_sigma,
-          float(target_cpk_goal),
-          extra_meta={"batch_label": b_lbl},
-      )
-      if b_obj is not None:
-        b_obj["fp"] = _bundle_fingerprint(b_obj)
-        p_batch_map[b_lbl] = b_obj
-
-    if p_batch_map:
-      bundles_by_project[p_name] = p_batch_map
+  bundles_by_project = _v2_build_project_bundles(
+      batch_entries=batch_entries,
+      confirmed_projects=confirmed_projects,
+      proj_map=proj_map,
+      specs_map=specs_map,
+      dataset_key=dataset_key,
+      spike_mode=spike_mode,
+      spike_param_val=spike_param_val,
+      spike_action=spike_action,
+      pt_min_val=pt_min_val,
+      pt_max_val=pt_max_val,
+      exclude_ranges_str=exclude_ranges_str,
+      filter_mode=filter_mode,
+      custom_min=custom_min,
+      custom_max=custom_max,
+      sample_range_mode=sample_range_mode,
+      custom_seq_start=custom_seq_start,
+      custom_seq_end=custom_seq_end,
+      enable_sigma_tuning=enable_sigma_tuning,
+      sigma_target_proj=sigma_target_proj,
+      sigma_target_batch=sigma_target_batch,
+      center_align_pct=center_align_pct,
+      tuning_mode=tuning_mode,
+      manual_target_sigma=manual_target_sigma,
+      target_cpk_goal=target_cpk_goal,
+  )
 
   if not bundles_by_project:
     st.error("Insufficient valid data points across batches.")
@@ -4055,37 +4158,16 @@ def run_v2_app():
   batch_labels_all = tuple(b["label"] for b in batch_entries)
   render_v2_header()
 
-  top_bar1, top_bar2 = st.columns([4.2, 1.0])
+  top_bar1, top_bar2 = st.columns([4.4, 1.0])
   with top_bar1:
-    with st.expander(
-        "统一项目组名称（手动填好后点击生成/更新，常驻拼接图表类别）"
-        if lang == "zh"
-        else (
-            "Unified Group Names (Fill above & apply; chart category stays"
-            " attached)"
-        ),
-        expanded=True,
-    ):
-      n_cols_v2 = 2 if len(ready_projects) >= 2 else 1
-      grid_v2 = st.columns(n_cols_v2)
-      for idx_p, p_name in enumerate(ready_projects):
-        dk = f"v2_base_title_draft_{p_name}"
-        if dk not in st.session_state:
-          st.session_state[dk] = confirmed_v2_base_titles.get(p_name, p_name)
-        with grid_v2[idx_p % n_cols_v2]:
-          st.text_input(
-              f"{p_name} — 自定义名称" if lang == "zh" else f"{p_name} — Custom Name",
-              placeholder=p_name,
-              key=dk,
-          )
-      if st.button(
-          "确认名称并生成/更新图像" if lang == "zh" else "Apply Names & Update Charts",
-          key=f"v2_btn_apply_titles_{dataset_key}",
-          type="primary",
-      ):
-        _sync_v2_base_titles(ready_projects)
-        st.rerun()
-
+    _render_flat_group_names_panel(
+        ready_projects=ready_projects,
+        confirmed_dict=confirmed_v2_base_titles,
+        sync_callback=_sync_v2_base_titles,
+        btn_key="v2_base_title",
+        dataset_key=dataset_key,
+        lang=lang,
+    )
   with top_bar2:
     show_outer_border = st.checkbox(
         t("border_chk"), value=True, key=f"v2_show_border_{dataset_key}"
@@ -4135,13 +4217,15 @@ def run_v2_app():
     with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
       for p_name in ready_projects:
         safe_p = re.sub(r'[\\/*?:"<>|]', "_", p_name)
-        base_n = str(confirmed_v2_base_titles.get(p_name, p_name)).strip() or p_name
+        base_n = (
+            str(confirmed_v2_base_titles.get(p_name, p_name)).strip() or p_name
+        )
         t_cmp, t_hist_z, _, t_cap_pref, _ = _build_v2_titles_from_base(
             base_n, lang=lang
         )
         zf.writestr(
             f"{safe_p}/{safe_p}_Compare.png",
-            cached_multi_batch_comparison_png(
+            cached_v2_multi_batch_comparison_png(
                 batch_labels_all,
                 bundles_by_project[p_name],
                 t_cmp,
@@ -4151,7 +4235,7 @@ def run_v2_app():
         )
         zf.writestr(
             f"{safe_p}/{safe_p}_Histogram.png",
-            cached_grouped_histogram_png(
+            cached_v2_grouped_histogram_png(
                 batch_labels_all,
                 bundles_by_project[p_name],
                 t_hist_z,
@@ -4160,6 +4244,9 @@ def run_v2_app():
                 True,
                 True,
                 show_outer_border,
+                "Auto",
+                None,
+                None,
                 lang=lang,
             ),
         )
@@ -4199,9 +4286,18 @@ def run_v2_app():
           lbl for lbl in batch_labels_all if lbl in p_batch_map
       ]
       safe_p = re.sub(r'[\\/*?:"<>|]', "_", p_name)
-      base_n = str(confirmed_v2_base_titles.get(p_name, p_name)).strip() or p_name
+      base_n = (
+          str(confirmed_v2_base_titles.get(p_name, p_name)).strip() or p_name
+      )
       t_cmp, t_hist, t_mean_title, t_cap_prefix, t_box_prefix = (
           _build_v2_titles_from_base(base_n, lang=lang)
+      )
+
+      all_concat_p = np.concatenate(
+          [p_batch_map[lbl]["all_valid_vals"] for lbl in available_b_labels]
+      )
+      p_d_xmin, p_d_xmax = float(np.min(all_concat_p)), float(
+          np.max(all_concat_p)
       )
 
       sub_cmp, sub_single, sub_data = st.tabs([
@@ -4211,7 +4307,7 @@ def run_v2_app():
       ])
 
       with sub_cmp:
-        png_cmp = cached_multi_batch_comparison_png(
+        png_cmp = cached_v2_multi_batch_comparison_png(
             batch_labels_all, p_batch_map, t_cmp, show_outer_border, lang=lang
         )
         st.image(png_cmp, width=980)
@@ -4222,7 +4318,7 @@ def run_v2_app():
         )
 
         st.markdown("---")
-        hc1, hc2, hc3, hc4 = st.columns([1.2, 1.3, 1.2, 1.2])
+        hc1, hc2, hc3, hc4 = st.columns([1.3, 1.1, 1.2, 1.2])
         hist_bins = hc1.slider(
             "Bins",
             min_value=8,
@@ -4248,7 +4344,29 @@ def run_v2_app():
             key=f"v2_hspec_{dataset_key}_{p_name}",
         )
 
-        png_hist = cached_grouped_histogram_png(
+        hx1, hx2, hx3, _ = st.columns([1.2, 1.1, 1.1, 2.0])
+        hist_x_mode = hx1.selectbox(
+            "X-Axis",
+            options=["Auto", "Manual"],
+            index=0,
+            key=f"v2_hx_{dataset_key}_{p_name}",
+        )
+        hist_xmin, hist_xmax = None, None
+        if hist_x_mode == "Manual":
+          hist_xmin = hx2.number_input(
+              "X-Min",
+              value=round(p_d_xmin, 4),
+              format="%.4f",
+              key=f"v2_hxmin_{dataset_key}_{p_name}",
+          )
+          hist_xmax = hx3.number_input(
+              "X-Max",
+              value=round(p_d_xmax, 4),
+              format="%.4f",
+              key=f"v2_hxmax_{dataset_key}_{p_name}",
+          )
+
+        png_hist = cached_v2_grouped_histogram_png(
             batch_labels_all,
             p_batch_map,
             t_hist,
@@ -4257,6 +4375,9 @@ def run_v2_app():
             show_fit_line,
             show_h_spec,
             show_outer_border,
+            hist_x_mode,
+            hist_xmin,
+            hist_xmax,
             lang=lang,
         )
         st.image(png_hist, width=980)
@@ -4267,7 +4388,7 @@ def run_v2_app():
         )
 
         st.markdown("---")
-        png_mt = cached_multi_batch_mean_trend_png(
+        png_mt = cached_v2_multi_batch_mean_trend_png(
             batch_labels_all,
             p_batch_map,
             t_mean_title,
@@ -4282,80 +4403,128 @@ def run_v2_app():
         )
 
       with sub_single:
-        chosen_b_lbl = st.selectbox(
-            "Batch" if lang == "en" else "选择批次",
-            options=available_b_labels,
-            key=f"v2_pick_batch_{dataset_key}_{p_name}",
-        )
-        b_cur = p_batch_map[chosen_b_lbl]
-        b_cur_fp = b_cur["fp"]
-        safe_b = re.sub(r'[\\/*?:"<>|]', "_", chosen_b_lbl)
-        cur_all_v = b_cur["all_valid_vals"]
+        # 批次直接平铺展示（不再藏在下拉框里）
+        batch_tabs = st.tabs(available_b_labels)
+        for b_tab, chosen_b_lbl in zip(batch_tabs, available_b_labels):
+          with b_tab:
+            b_cur = p_batch_map[chosen_b_lbl]
+            b_cur_fp = b_cur["fp"]
+            safe_b = re.sub(r'[\\/*?:"<>|]', "_", chosen_b_lbl)
+            cur_all_v = b_cur["all_valid_vals"]
 
-        sc_left, sc_right = st.columns(2)
-        with sc_left:
-          bcx1, bcx2, bcx3 = st.columns(3)
-          bcap_x_mode = bcx1.selectbox(
-              "X-Axis",
-              options=["Auto", "Manual"],
-              index=0,
-              key=f"v2_bcap_x_{dataset_key}_{p_name}_{chosen_b_lbl}",
-          )
-          bcap_xmin, bcap_xmax = None, None
-          if bcap_x_mode == "Manual":
-            bcap_xmin = bcx2.number_input(
-                "X-Min",
-                value=round(float(np.min(cur_all_v)), 4),
-                format="%.4f",
-                key=f"v2_bcap_xmin_{dataset_key}_{p_name}_{chosen_b_lbl}",
+            meta_txt = (
+                f"N={b_cur['total_n']} · μ={b_cur['sample_mean']:.4f} ·"
+                f" σ(Wi)={b_cur['std_within']:.5f} · CPK={b_cur['cpk']:.2f}"
+                if lang == "zh"
+                else (
+                    f"N={b_cur['total_n']} · Mean={b_cur['sample_mean']:.4f} ·"
+                    f" σ(Wi)={b_cur['std_within']:.5f} ·"
+                    f" CPK={b_cur['cpk']:.2f}"
+                )
             )
-            bcap_xmax = bcx3.number_input(
-                "X-Max",
-                value=round(float(np.max(cur_all_v)), 4),
-                format="%.4f",
-                key=f"v2_bcap_xmax_{dataset_key}_{p_name}_{chosen_b_lbl}",
+            st.markdown(
+                f'<div class="v2-section-bar">'
+                f'<span class="v2-section-title">{chosen_b_lbl}</span>'
+                f'<span class="v2-section-meta">{meta_txt}</span>'
+                f"</div>",
+                unsafe_allow_html=True,
             )
-          png_b_cap = cached_capability_png(
-              b_cur_fp,
-              b_cur,
-              f"{t_cap_prefix} [{chosen_b_lbl}]",
-              9.6,
-              7.2,
-              show_outer_border,
-              bcap_x_mode,
-              bcap_xmin,
-              bcap_xmax,
-          )
-          st.image(png_b_cap, width=640)
-          render_chart_action_bar(
-              png_b_cap,
-              f"{safe_p}_{safe_b}_CPK.png",
-              f"v2_bcap_{dataset_key}_{p_name}_{chosen_b_lbl}",
-          )
-        with sc_right:
-          show_out_b = st.checkbox(
-              "Outliers" if lang == "en" else "显示异常点",
-              value=False,
-              key=f"v2_bout_{dataset_key}_{p_name}_{chosen_b_lbl}",
-          )
-          png_b_box = cached_box_png(
-              b_cur_fp,
-              b_cur,
-              f"{t_box_prefix} [{chosen_b_lbl}]",
-              9.6,
-              6.4,
-              show_out_b,
-              False,
-              False,
-              4,
-              show_outer_border,
-          )
-          st.image(png_b_box, width=640)
-          render_chart_action_bar(
-              png_b_box,
-              f"{safe_p}_{safe_b}_Box.png",
-              f"v2_bbox_{dataset_key}_{p_name}_{chosen_b_lbl}",
-          )
+
+            sc_left, sc_right = st.columns(2, gap="large")
+
+            with sc_left:
+              st.markdown(
+                  f"**{'过程能力报告 (Capability)' if lang == 'zh' else 'Process Capability'}**"
+              )
+              bcx1, bcx2, bcx3 = st.columns([1.2, 1.0, 1.0])
+              bcap_x_mode = bcx1.selectbox(
+                  "X-Axis",
+                  options=["Auto", "Manual"],
+                  index=0,
+                  key=f"v2_bcap_x_{dataset_key}_{p_name}_{chosen_b_lbl}",
+              )
+              bcap_xmin, bcap_xmax = None, None
+              if bcap_x_mode == "Manual":
+                bcap_xmin = bcx2.number_input(
+                    "X-Min",
+                    value=round(float(np.min(cur_all_v)), 4),
+                    format="%.4f",
+                    key=f"v2_bcap_xmin_{dataset_key}_{p_name}_{chosen_b_lbl}",
+                )
+                bcap_xmax = bcx3.number_input(
+                    "X-Max",
+                    value=round(float(np.max(cur_all_v)), 4),
+                    format="%.4f",
+                    key=f"v2_bcap_xmax_{dataset_key}_{p_name}_{chosen_b_lbl}",
+                )
+              else:
+                bcx2.markdown(
+                    "<div style='height:38px;'></div>", unsafe_allow_html=True
+                )
+                bcx3.markdown(
+                    "<div style='height:38px;'></div>", unsafe_allow_html=True
+                )
+
+              png_b_cap = cached_capability_png(
+                  b_cur_fp,
+                  b_cur,
+                  f"{t_cap_prefix} [{chosen_b_lbl}]",
+                  9.6,
+                  6.8,
+                  show_outer_border,
+                  bcap_x_mode,
+                  bcap_xmin,
+                  bcap_xmax,
+              )
+              st.image(png_b_cap, use_container_width=True)
+              render_chart_action_bar(
+                  png_b_cap,
+                  f"{safe_p}_{safe_b}_CPK.png",
+                  f"v2_bcap_{dataset_key}_{p_name}_{chosen_b_lbl}",
+              )
+
+            with sc_right:
+              st.markdown(
+                  f"**{'通道分布箱线图 (Box Plot)' if lang == 'zh' else 'Channel Box Plot'}**"
+              )
+              bo1, bo2, bo3 = st.columns([1.0, 1.0, 1.0])
+              show_out_b = bo1.checkbox(
+                  "Outliers" if lang == "en" else "异常点",
+                  value=False,
+                  key=f"v2_bout_{dataset_key}_{p_name}_{chosen_b_lbl}",
+              )
+              show_med_b = bo2.checkbox(
+                  "Median" if lang == "en" else "中位数",
+                  value=False,
+                  key=f"v2_bmed_{dataset_key}_{p_name}_{chosen_b_lbl}",
+              )
+              show_mean_b = bo3.checkbox(
+                  "Mean" if lang == "en" else "均值",
+                  value=False,
+                  key=f"v2_bmean_{dataset_key}_{p_name}_{chosen_b_lbl}",
+              )
+              st.markdown(
+                  "<div style='height:38px;'></div>", unsafe_allow_html=True
+              )
+
+              png_b_box = cached_box_png(
+                  b_cur_fp,
+                  b_cur,
+                  f"{t_box_prefix} [{chosen_b_lbl}]",
+                  9.6,
+                  6.8,
+                  show_out_b,
+                  show_med_b,
+                  show_mean_b,
+                  4,
+                  show_outer_border,
+              )
+              st.image(png_b_box, use_container_width=True)
+              render_chart_action_bar(
+                  png_b_box,
+                  f"{safe_p}_{safe_b}_Box.png",
+                  f"v2_bbox_{dataset_key}_{p_name}_{chosen_b_lbl}",
+              )
 
       with sub_data:
         excel_buf = io.BytesIO()
