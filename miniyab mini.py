@@ -191,6 +191,9 @@ I18N = {
         "zip_dl": "下载图表压缩包 (.zip)",
         "dl_btn": "导出筛选后数据 (.xlsx)",
         "dl_png": "下载 PNG 图片",
+        "load_data_chk": (
+            "加载明细数据表并生成 Excel 导出文件（数据量大时按需勾选，避免调图卡顿）"
+        ),
         "tab_cap": "过程能力图",
         "tab_box": "箱线图",
         "tab_ts": "时序图",
@@ -296,6 +299,10 @@ I18N = {
         "zip_dl": "Download Charts (.zip)",
         "dl_btn": "Export Filtered Data (.xlsx)",
         "dl_png": "Download PNG",
+        "load_data_chk": (
+            "Load detail tables & generate Excel export (check on demand for"
+            " large datasets)"
+        ),
         "tab_cap": "Capability",
         "tab_box": "Box Plot",
         "tab_ts": "Time Series",
@@ -3435,31 +3442,49 @@ def run_v1_app():
         )
 
       with tab_data:
-        df_clean_export = b["df_clean"].drop(
-            columns=["_Row_Mean_"], errors="ignore"
+        load_v1_data = st.checkbox(
+            t("load_data_chk"),
+            value=False,
+            key=f"v1_load_data_{dataset_key}_{p_name}",
         )
-        df_removed_export = b["df_removed"].drop(
-            columns=["_Row_Mean_"], errors="ignore"
-        )
-        excel_buf = io.BytesIO()
-        with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
-          df_clean_export.to_excel(writer, sheet_name="Valid_Data", index=False)
-          df_removed_export.to_excel(
-              writer, sheet_name="Filtered_Out_Rows", index=False
+        if load_v1_data:
+          df_clean_export = b["df_clean"].drop(
+              columns=["_Row_Mean_"], errors="ignore"
           )
-        excel_buf.seek(0)
-        st.download_button(
-            t("dl_btn"),
-            data=excel_buf,
-            file_name=f"{safe_prefix}_Filtered.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key=f"v1_dl_xlsx_{dataset_key}_{p_name}",
-        )
-        sub_t1, sub_t2 = st.tabs(["Valid Data", "Filtered Out Rows"])
-        with sub_t1:
-          st.dataframe(df_clean_export, width="stretch")
-        with sub_t2:
-          st.dataframe(df_removed_export, width="stretch")
+          df_removed_export = b["df_removed"].drop(
+              columns=["_Row_Mean_"], errors="ignore"
+          )
+          excel_buf = io.BytesIO()
+          with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
+            df_clean_export.to_excel(
+                writer, sheet_name="Valid_Data", index=False
+            )
+            df_removed_export.to_excel(
+                writer, sheet_name="Filtered_Out_Rows", index=False
+            )
+          excel_buf.seek(0)
+          st.download_button(
+              t("dl_btn"),
+              data=excel_buf,
+              file_name=f"{safe_prefix}_Filtered.xlsx",
+              mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              key=f"v1_dl_xlsx_{dataset_key}_{p_name}",
+          )
+          sub_t1, sub_t2 = st.tabs(["Valid Data", "Filtered Out Rows"])
+          with sub_t1:
+            st.dataframe(df_clean_export, width="stretch")
+          with sub_t2:
+            st.dataframe(df_removed_export, width="stretch")
+        else:
+          n_valid_rows = len(b["df_clean"])
+          n_removed_rows = len(b["df_removed"])
+          st.info(
+              f"当前已跳过表格渲染与 Excel 打包（有效数据 **{n_valid_rows}** 行，已过滤 **{n_removed_rows}** 行）。勾选上方复选框即可查看明细或导出 `.xlsx`。"
+              if lang == "zh"
+              else (
+                  f"Detail table rendering & Excel export skipped (**{n_valid_rows}** valid rows, **{n_removed_rows}** filtered rows). Check the box above to view or export `.xlsx`."
+              )
+          )
 
 
 # ==============================================================================
@@ -4527,36 +4552,54 @@ def run_v2_app():
               )
 
       with sub_data:
-        excel_buf = io.BytesIO()
-        used_sh_names = set()
-        with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
+        load_v2_data = st.checkbox(
+            t("load_data_chk"),
+            value=False,
+            key=f"v2_load_data_{dataset_key}_{p_name}",
+        )
+        if load_v2_data:
+          excel_buf = io.BytesIO()
+          used_sh_names = set()
+          with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
+            for b_lbl in available_b_labels:
+              base_sh = re.sub(r'[\\/*?:\[\]]', "_", b_lbl)[:28] or "Batch"
+              sh_name = base_sh
+              cnt_sh = 1
+              while sh_name in used_sh_names:
+                suffix = f"_{cnt_sh}"
+                sh_name = f"{base_sh[:31 - len(suffix)]}{suffix}"
+                cnt_sh += 1
+              used_sh_names.add(sh_name)
+              df_exp = p_batch_map[b_lbl]["df_clean"].drop(
+                  columns=["_Row_Mean_"], errors="ignore"
+              )
+              df_exp.to_excel(writer, sheet_name=sh_name, index=False)
+          excel_buf.seek(0)
+          st.download_button(
+              t("dl_btn"),
+              data=excel_buf,
+              file_name=f"{safe_p}_Valid_Batches.xlsx",
+              mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              key=f"v2_dl_xlsx_{dataset_key}_{p_name}",
+          )
           for b_lbl in available_b_labels:
-            base_sh = re.sub(r'[\\/*?:\[\]]', "_", b_lbl)[:28] or "Batch"
-            sh_name = base_sh
-            cnt_sh = 1
-            while sh_name in used_sh_names:
-              suffix = f"_{cnt_sh}"
-              sh_name = f"{base_sh[:31 - len(suffix)]}{suffix}"
-              cnt_sh += 1
-            used_sh_names.add(sh_name)
-            df_exp = p_batch_map[b_lbl]["df_clean"].drop(
+            df_disp = p_batch_map[b_lbl]["df_clean"].drop(
                 columns=["_Row_Mean_"], errors="ignore"
             )
-            df_exp.to_excel(writer, sheet_name=sh_name, index=False)
-        excel_buf.seek(0)
-        st.download_button(
-            t("dl_btn"),
-            data=excel_buf,
-            file_name=f"{safe_p}_Valid_Batches.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key=f"v2_dl_xlsx_{dataset_key}_{p_name}",
-        )
-        for b_lbl in available_b_labels:
-          df_disp = p_batch_map[b_lbl]["df_clean"].drop(
-              columns=["_Row_Mean_"], errors="ignore"
+            st.caption(f"**{b_lbl}** (N={len(df_disp)})")
+            st.dataframe(df_disp, width="stretch")
+        else:
+          batch_counts_str = "，".join(
+              f"{b_lbl} ({len(p_batch_map[b_lbl]['df_clean'])} 行)"
+              for b_lbl in available_b_labels
           )
-          st.caption(f"**{b_lbl}** (N={len(df_disp)})")
-          st.dataframe(df_disp, width="stretch")
+          st.info(
+              f"当前已跳过多批次表格渲染与 Excel 打包（{batch_counts_str}）。勾选上方复选框即可查看明细或导出 `.xlsx`。"
+              if lang == "zh"
+              else (
+                  f"Multi-batch detail rendering & Excel export skipped ({batch_counts_str}). Check the box above to view or export `.xlsx`."
+              )
+          )
 
 
 # ==================== 路由分发 ====================
