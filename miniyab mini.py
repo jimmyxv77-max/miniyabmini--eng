@@ -113,6 +113,761 @@ def _get_distinct_palette(n):
   return out
 
 
+# ==================== 批次识别、检测时间提取与排序调序 ====================
+_BATCH_ROLL_PATTERNS = [
+    re.compile(
+        r"(?<![A-Za-z0-9])([A-Za-z]{1,6}\d{2,6}(?:[-_][A-Za-z0-9]{1,6})?)(?![A-Za-z0-9])"
+    ),
+    re.compile(
+        r"([A-Za-z0-9\-_]+批[次号]?[\-_]?[A-Za-z0-9]*卷?[A-Za-z0-9]*)",
+        flags=re.IGNORECASE,
+    ),
+]
+
+_TIME_COL_KEYWORDS = (
+    "时间",
+    "time",
+    "日期",
+    "date",
+    "timestamp",
+    "dt",
+    "时刻",
+    "采集",
+)
+
+
+def extract_batch_from_filename(filename):
+  """
+    从文件名中识别“批次+卷号”逻辑。
+    返回: (batch_id, roll_or_tag, is_confident)
+    """
+  stem = os.path.splitext(str(filename))[0].strip()
+  if not stem:
+    return "未知批次", "", False
+
+  roll_m = re.search(
+      r"(?:[\-_]+)(单干|双干|A面|B面|正极|负极|(?:卷|ROLL|R)\s*\d+)$",
+      stem,
+      flags=re.IGNORECASE,
+  )
+  roll_tag = roll_m.group(1).strip() if roll_m else ""
+
+  for pat in _BATCH_ROLL_PATTERNS:
+    m = pat.search(stem)
+    if m:
+      matched = m.group(1).strip("-_")
+      return matched.upper(), roll_tag, True
+
+  tokens = [tok for tok in re.split(r"[\s_\-]+", stem) if tok]
+  num_tokens = [tok for tok in tokens if re.search(r"\d", tok)]
+  if len(num_tokens) >= 1:
+    non_date_num = [tok for tok in num_tokens if not re.fullmatch(r"\d{8}", tok)]
+    if non_date_num:
+      return non_date_num[0].upper(), roll_tag, True
+
+  return stem, roll_tag, False
+
+
+def _natural_batch_sort_key(batch_label):
+  """按字母前缀 + 数字批次号 + 子卷号进行自然排序（如 J0003 < J0005 < J0006-1 < J0006-2）。"""
+  s = str(batch_label).strip().upper()
+  m = re.match(r"^([A-Z]+)(\d+)(?:[-_](\d+))?$", s)
+  if m:
+    prefix, main_num, sub_num = m.groups()
+    return (0, prefix, int(main_num), int(sub_num) if sub_num else 0, s)
+  parts = [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", s) if x]
+  return (1, "", 0, 0, parts)
+
+
+def _find_time_columns(df):
+  """查找列名包含“时间”、“Time”等关键词的列。"""
+  matched_cols = []
+  for col in df.columns:
+    col_str = str(col).strip().lower()
+    if any(k in col_str for k in _TIME_COL_KEYWORDS):
+      matched_cols.append(col)
+  return matched_cols
+
+
+def _detect_datetime_column(df, preferred_col=None):
+  """
+    优先从包含“时间”、“Time”（如扫描时间、检测时间）的列中识别日期时间列。
+    """
+  candidates = []
+  if preferred_col and preferred_col in df.columns:
+    candidates.append(preferred_col)
+  for c in _find_time_columns(df):
+    if c not in candidates:
+      candidates.append(c)
+
+  for col in candidates:
+    parsed = pd.to_datetime(df[col], errors="coerce")
+    if parsed.notna().sum() >= max(1, int(len(df) * 0.3)):
+      return col, parsed
+
+  for col in df.columns:
+    if col in (
+        "Row_Index",
+        "File_Row",
+        "Source_Batch",
+        "_Source_File_",
+        "_Batch_ID_",
+    ):
+      continue
+    if df[col].dtype == object or str(df[col].dtype).startswith("string"):
+      parsed = pd.to_datetime(df[col], errors="coerce")
+      if parsed.notna().sum() >= max(2, int(len(df) * 0.7)):
+        return col, parsed
+  return None, None
+
+
+def _extract_batch_time_summary(df_sub, preferred_col=None):
+  """
+    从批次数据中识别检测时间列，返回：
+    (time_col_name, min_dt, max_dt, mean_dt)
+    """
+  det_col, parsed = _detect_datetime_column(df_sub, preferred_col=preferred_col)
+  if det_col is None or parsed is None:
+    return None, None, None, None
+  valid_dt = parsed.dropna()
+  if valid_dt.empty:
+    return det_col, None, None, None
+  return (
+      det_col,
+      valid_dt.min(),
+      valid_dt.max(),
+      pd.Timestamp(np.mean(valid_dt.astype("int64"))),
+  )
+
+
+def _sort_and_adjust_batches(
+    batch_items,
+    prefix_key,
+    lang="zh",
+    time_anchor="min",
+):
+  """
+    batch_items: list of dict, 每个包含:
+      - "label": str (批次名)
+      - "df": DataFrame (该批次对应的数据切片)
+    返回: (ordered_batch_items, batch_time_meta_dict)
+    """
+  all_time_cols = []
+  for it in batch_items:
+    for tc in _find_time_columns(it["df"]):
+      if tc not in all_time_cols:
+        all_time_cols.append(tc)
+
+  chosen_t_col = None
+  if all_time_cols:
+    with st.sidebar.expander(
+        "批次检测时间与展示顺序调整"
+        if lang == "zh"
+        else "Batch Time & Display Order",
+        expanded=True,
+    ):
+      chosen_t_col = st.selectbox(
+          "检测时间列" if lang == "zh" else "Detection Time Column",
+          options=all_time_cols,
+          index=0,
+          key=f"{prefix_key}_det_time_col",
+      )
+      anchor_opt = st.radio(
+          "排序时间基准" if lang == "zh" else "Time Anchor",
+          options=["min", "mean", "max"],
+          horizontal=True,
+          format_func=lambda x: {
+              "min": ("最早检测时间" if lang == "zh" else "Earliest"),
+              "mean": ("平均检测时间" if lang == "zh" else "Mean"),
+              "max": ("最晚检测时间" if lang == "zh" else "Latest"),
+          }[x],
+          key=f"{prefix_key}_time_anchor",
+      )
+      return _render_time_and_order_controls(
+          batch_items=batch_items,
+          prefix_key=prefix_key,
+          lang=lang,
+          time_anchor=anchor_opt,
+          preferred_col=chosen_t_col,
+          in_expander=True,
+      )
+  else:
+    with st.sidebar.expander(
+        "批次检测时间与展示顺序调整"
+        if lang == "zh"
+        else "Batch Time & Display Order",
+        expanded=True,
+    ):
+      return _render_time_and_order_controls(
+          batch_items=batch_items,
+          prefix_key=prefix_key,
+          lang=lang,
+          time_anchor=time_anchor,
+          preferred_col=None,
+          in_expander=True,
+      )
+
+
+def _render_time_and_order_controls(
+    batch_items,
+    prefix_key,
+    lang="zh",
+    time_anchor="min",
+    preferred_col=None,
+    in_expander=True,
+):
+  raw_meta = {}
+  for item in batch_items:
+    lbl = str(item["label"])
+    t_col, t_min, t_max, t_mean = _extract_batch_time_summary(
+        item["df"], preferred_col=preferred_col
+    )
+    base_dt = (
+        t_min
+        if time_anchor == "min"
+        else (t_max if time_anchor == "max" else t_mean)
+    )
+    raw_meta[lbl] = {
+        "time_col": t_col,
+        "t_min": t_min,
+        "t_max": t_max,
+        "base_dt": base_dt,
+    }
+
+  def _default_key(it):
+    lbl = str(it["label"])
+    b_dt = raw_meta[lbl]["base_dt"]
+    if b_dt is not None and pd.notna(b_dt):
+      return (0, b_dt.timestamp(), _natural_batch_sort_key(lbl))
+    return (1, float("inf"), _natural_batch_sort_key(lbl))
+
+  default_sorted_items = sorted(batch_items, key=_default_key)
+  default_order_labels = [str(it["label"]) for it in default_sorted_items]
+
+  st.caption(
+      "默认按检测时间升序；若无时间列则按批次号自然排序（如 J0003 在 J0005 前）。可手动调整批次时间或上下移动顺序："
+      if lang == "zh"
+      else (
+          "Sorted by test timestamp by default (fallback to natural batch"
+          " order); adjust time offset or reorder below:"
+      )
+  )
+
+  effective_dt_map = {}
+  for lbl in default_order_labels:
+    info = raw_meta[lbl]
+    t_min_s = (
+        info["t_min"].strftime("%Y-%m-%d %H:%M:%S")
+        if info["t_min"] is not None and pd.notna(info["t_min"])
+        else ("无时间列" if lang == "zh" else "No Time Col")
+    )
+    t_max_s = (
+        info["t_max"].strftime("%Y-%m-%d %H:%M:%S")
+        if info["t_max"] is not None and pd.notna(info["t_max"])
+        else ""
+    )
+    time_range_hint = (
+        f"{t_min_s} ~ {t_max_s}" if t_max_s and t_max_s != t_min_s else t_min_s
+    )
+
+    c_lbl, c_off = st.columns([1.45, 1.0])
+    c_lbl.markdown(
+        f"**{lbl}**  \n<span style='font-size:11.5px;opacity:0.8;'>{time_range_hint}</span>",
+        unsafe_allow_html=True,
+    )
+    offset_min = c_off.number_input(
+        "时间偏移(分)" if lang == "zh" else "Offset (min)",
+        min_value=-10080.0,
+        max_value=10080.0,
+        value=0.0,
+        step=5.0,
+        key=f"{prefix_key}_toff_{lbl}",
+    )
+    base_dt = info["base_dt"]
+    if base_dt is not None and pd.notna(base_dt):
+      effective_dt_map[lbl] = base_dt + pd.Timedelta(minutes=float(offset_min))
+    else:
+      effective_dt_map[lbl] = None
+
+  order_key = f"{prefix_key}_custom_order"
+  if order_key not in st.session_state or set(
+      st.session_state[order_key]
+  ) != set(default_order_labels):
+    st.session_state[order_key] = list(default_order_labels)
+
+  if st.button(
+      "按调整后检测时间重排" if lang == "zh" else "Sort by Adjusted Time",
+      key=f"{prefix_key}_btn_sort_by_time",
+      use_container_width=True,
+  ):
+    st.session_state[order_key] = sorted(
+        default_order_labels,
+        key=lambda l: (
+            (0, effective_dt_map[l].timestamp(), _natural_batch_sort_key(l))
+            if effective_dt_map.get(l) is not None
+            and pd.notna(effective_dt_map[l])
+            else (1, float("inf"), _natural_batch_sort_key(l))
+        ),
+    )
+    st.rerun()
+
+  cur_order = list(st.session_state[order_key])
+  for idx_o, b_lbl in enumerate(cur_order):
+    r1, r2, r3 = st.columns([2.2, 0.65, 0.65])
+    eff_str = (
+        effective_dt_map[b_lbl].strftime("%m-%d %H:%M")
+        if effective_dt_map.get(b_lbl) is not None
+        and pd.notna(effective_dt_map[b_lbl])
+        else ("顺位兜底" if lang == "zh" else "Order Fallback")
+    )
+    r1.markdown(f"{idx_o + 1}. **{b_lbl}** `({eff_str})`")
+    if r2.button(
+        "↑",
+        key=f"{prefix_key}_up_{b_lbl}_{idx_o}",
+        disabled=(idx_o == 0),
+        use_container_width=True,
+    ):
+      cur_order[idx_o - 1], cur_order[idx_o] = (
+          cur_order[idx_o],
+          cur_order[idx_o - 1],
+      )
+      st.session_state[order_key] = cur_order
+      st.rerun()
+    if r3.button(
+        "↓",
+        key=f"{prefix_key}_dn_{b_lbl}_{idx_o}",
+        disabled=(idx_o == len(cur_order) - 1),
+        use_container_width=True,
+    ):
+      cur_order[idx_o + 1], cur_order[idx_o] = (
+          cur_order[idx_o],
+          cur_order[idx_o + 1],
+      )
+      st.session_state[order_key] = cur_order
+      st.rerun()
+
+  final_order = list(st.session_state[order_key])
+  item_by_label = {str(it["label"]): it for it in batch_items}
+  ordered_items = [item_by_label[l] for l in final_order if l in item_by_label]
+
+  for lbl in final_order:
+    raw_meta[lbl]["effective_dt"] = effective_dt_map.get(lbl)
+    raw_meta[lbl]["display_rank"] = final_order.index(lbl) + 1
+
+  return ordered_items, raw_meta
+
+
+def _assign_batches_to_df(
+    df_target,
+    mode_choice,
+    manual_logic_choice,
+    file_custom_names=None,
+    time_col=None,
+    time_ranges_cfg=None,
+    default_fallback_label="Batch_1",
+):
+  out_df = df_target.copy()
+  n_rows = len(out_df)
+  if n_rows == 0:
+    out_df["_Batch_ID_"] = pd.Series([], dtype=str)
+    return out_df
+
+  file_custom_names = file_custom_names or {}
+
+  if mode_choice == "auto_filename":
+    if "_Source_File_" in out_df.columns:
+      batch_series = out_df["_Source_File_"].map(
+          lambda fn: extract_batch_from_filename(fn)[0]
+      )
+      out_df["_Batch_ID_"] = batch_series.astype(str)
+    elif "Source_Batch" in out_df.columns:
+      out_df["_Batch_ID_"] = out_df["Source_Batch"].map(
+          lambda s: extract_batch_from_filename(str(s).split(" [")[0])[0]
+      ).astype(str)
+    else:
+      out_df["_Batch_ID_"] = default_fallback_label
+    return out_df
+
+  if manual_logic_choice == "by_file":
+    if "_Source_File_" in out_df.columns:
+      out_df["_Batch_ID_"] = out_df["_Source_File_"].map(
+          lambda fn: str(file_custom_names.get(fn, fn)).strip() or str(fn)
+      )
+    elif "Source_Batch" in out_df.columns:
+      out_df["_Batch_ID_"] = out_df["Source_Batch"].map(
+          lambda sb: str(file_custom_names.get(sb, sb)).strip() or str(sb)
+      )
+    else:
+      out_df["_Batch_ID_"] = str(
+          file_custom_names.get(default_fallback_label, default_fallback_label)
+      )
+    return out_df
+
+  ranges_cfg = time_ranges_cfg or []
+  if not ranges_cfg:
+    out_df["_Batch_ID_"] = default_fallback_label
+    return out_df
+
+  if time_col and time_col != "__ROW_SEQ__" and time_col in out_df.columns:
+    dt_s = pd.to_datetime(out_df[time_col], errors="coerce")
+    assigned = np.array(["未匹配时间段"] * n_rows, dtype=object)
+    for r_item in ranges_cfg:
+      b_name = str(r_item.get("name", "")).strip() or "时间批次"
+      t_start = pd.to_datetime(r_item.get("start"), errors="coerce")
+      t_end = pd.to_datetime(r_item.get("end"), errors="coerce")
+      mask = dt_s.notna()
+      if pd.notna(t_start):
+        mask = mask & (dt_s >= t_start)
+      if pd.notna(t_end):
+        mask = mask & (dt_s <= t_end)
+      assigned[mask.to_numpy(dtype=bool)] = b_name
+    out_df["_Batch_ID_"] = assigned
+  else:
+    seq_arr = (
+        out_df["Row_Index"].to_numpy(dtype=int)
+        if "Row_Index" in out_df.columns
+        else np.arange(1, n_rows + 1)
+    )
+    assigned = np.array(["未匹配区间"] * n_rows, dtype=object)
+    for r_item in ranges_cfg:
+      b_name = str(r_item.get("name", "")).strip() or "区间批次"
+      s_idx = int(r_item.get("start_row", 1))
+      e_idx = int(r_item.get("end_row", n_rows))
+      mask = (seq_arr >= s_idx) & (seq_arr <= e_idx)
+      assigned[mask] = b_name
+    out_df["_Batch_ID_"] = assigned
+
+  return out_df
+
+
+def _render_batch_identification_controls(
+    prefix_key,
+    df_sample,
+    source_items,
+    lang="zh",
+    allow_mode=True,
+):
+  st.sidebar.markdown("---")
+  st.sidebar.markdown(
+      "**批次识别与颜色查看** / **Batch ID & Color View**"
+      if lang == "zh"
+      else "**Batch Identification & Color View**"
+  )
+
+  auto_results = [
+      (it["display"], extract_batch_from_filename(it["display"]))
+      for it in source_items
+  ]
+  unconfident_files = [disp for disp, (_, _, ok) in auto_results if not ok]
+
+  if allow_mode:
+    mode_options = ["auto_filename", "manual"]
+    mode_labels = {
+        "auto_filename": (
+            "自动按文件名识别（批次+卷号）"
+            if lang == "zh"
+            else "Auto by Filename (Batch+Roll)"
+        ),
+        "manual": (
+            "手动区分批次（文件 / 时间范围）"
+            if lang == "zh"
+            else "Manual Batch Grouping"
+        ),
+    }
+    default_mode_idx = 1 if unconfident_files else 0
+    mode_choice = st.sidebar.selectbox(
+        "批次识别方式" if lang == "zh" else "Batch Recognition Mode",
+        options=mode_options,
+        index=default_mode_idx,
+        format_func=lambda x: mode_labels[x],
+        key=f"{prefix_key}_batch_mode",
+    )
+  else:
+    mode_choice = "auto_filename"
+
+  if mode_choice == "auto_filename" and auto_results:
+    preview_lines = []
+    for disp, (b_id, r_tag, ok) in auto_results[:6]:
+      r_str = f" · 卷:{r_tag}" if r_tag else ""
+      tag_ok = (
+          ""
+          if ok
+          else (" [未明确识别，建议手动]" if lang == "zh" else " [Ambiguous]")
+      )
+      preview_lines.append(f"`{disp}` → **{b_id}**{r_str}{tag_ok}")
+    st.sidebar.caption(
+        "文件名识别预览：\n\n" + "  \n".join(preview_lines)
+        if lang == "zh"
+        else "Filename preview:\n\n" + "  \n".join(preview_lines)
+    )
+
+  manual_logic = "by_file"
+  file_custom_names = {}
+  time_col = "__ROW_SEQ__"
+  time_ranges_cfg = []
+
+  if mode_choice == "manual":
+    manual_logic = st.sidebar.radio(
+        "手动批次划分逻辑" if lang == "zh" else "Manual Grouping Logic",
+        options=["by_file", "by_time_range"],
+        format_func=lambda x: (
+            ("按不同文件区分批次" if lang == "zh" else "One Batch per File")
+            if x == "by_file"
+            else (
+                "按时间范围区分批次" if lang == "zh" else "Group by Time Range"
+            )
+        ),
+        key=f"{prefix_key}_manual_logic",
+    )
+
+    if manual_logic == "by_file":
+      with st.sidebar.expander(
+          "设定各文件对应批次名称" if lang == "zh" else "Assign Batch per File",
+          expanded=True,
+      ):
+        for idx_s, it in enumerate(source_items):
+          c_name = st.text_input(
+              f"文件 {idx_s + 1}: {it['display']}",
+              value=it["display"],
+              key=f"{prefix_key}_file_batch_name_{idx_s}_{it['id']}",
+          )
+          file_custom_names[it["id"]] = c_name.strip() or it["display"]
+          file_custom_names[it["display"]] = c_name.strip() or it["display"]
+
+    else:
+      det_col, _ = _detect_datetime_column(df_sample)
+      col_candidates = (
+          [det_col]
+          + [c for c in df_sample.columns if c != det_col and c != "_Batch_ID_"]
+          if det_col
+          else [c for c in df_sample.columns if c != "_Batch_ID_"]
+      )
+      col_options = ["__ROW_SEQ__"] + col_candidates
+      time_col = st.sidebar.selectbox(
+          "时间列（无时间列则按序号区间）"
+          if lang == "zh"
+          else "Time Column (or Row Seq)",
+          options=col_options,
+          index=1 if det_col else 0,
+          format_func=lambda c: (
+              ("行序号区间 (Row_Index)" if lang == "zh" else "Row Index Range")
+              if c == "__ROW_SEQ__"
+              else str(c)
+          ),
+          key=f"{prefix_key}_time_col",
+      )
+
+      n_seg = st.sidebar.number_input(
+          "划分时间/区间段数" if lang == "zh" else "Number of Time Ranges",
+          min_value=1,
+          max_value=20,
+          value=min(
+              3, max(1, len(source_items) if len(source_items) > 1 else 2)
+          ),
+          step=1,
+          key=f"{prefix_key}_time_seg_cnt",
+      )
+
+      with st.sidebar.expander(
+          "配置各时间范围批次" if lang == "zh" else "Configure Time Ranges",
+          expanded=True,
+      ):
+        if time_col != "__ROW_SEQ__" and time_col in df_sample.columns:
+          dt_series = pd.to_datetime(
+              df_sample[time_col], errors="coerce"
+          ).dropna()
+          min_t_str = (
+              dt_series.min().strftime("%Y-%m-%d %H:%M:%S")
+              if not dt_series.empty
+              else "2026-01-01 00:00:00"
+          )
+          max_t_str = (
+              dt_series.max().strftime("%Y-%m-%d %H:%M:%S")
+              if not dt_series.empty
+              else "2026-12-31 23:59:59"
+          )
+          for seg_i in range(int(n_seg)):
+            st.markdown(f"**时段 {seg_i + 1}**")
+            b_lbl_in = st.text_input(
+                "批次名称" if lang == "zh" else "Batch Name",
+                value=f"T_Batch_{seg_i + 1}",
+                key=f"{prefix_key}_t_name_{seg_i}",
+            )
+            tc1, tc2 = st.columns(2)
+            t_s_in = tc1.text_input(
+                "开始时间" if lang == "zh" else "Start",
+                value=min_t_str if seg_i == 0 else "",
+                key=f"{prefix_key}_t_start_{seg_i}",
+            )
+            t_e_in = tc2.text_input(
+                "结束时间" if lang == "zh" else "End",
+                value=max_t_str if seg_i == int(n_seg) - 1 else "",
+                key=f"{prefix_key}_t_end_{seg_i}",
+            )
+            time_ranges_cfg.append({
+                "name": b_lbl_in,
+                "start": t_s_in.strip() or None,
+                "end": t_e_in.strip() or None,
+            })
+        else:
+          total_r = max(1, len(df_sample))
+          step_r = max(1, total_r // int(n_seg))
+          for seg_i in range(int(n_seg)):
+            st.markdown(f"**区间 {seg_i + 1}**")
+            b_lbl_in = st.text_input(
+                "批次名称" if lang == "zh" else "Batch Name",
+                value=f"Range_Batch_{seg_i + 1}",
+                key=f"{prefix_key}_r_name_{seg_i}",
+            )
+            rc1, rc2 = st.columns(2)
+            def_s = seg_i * step_r + 1
+            def_e = (
+                total_r
+                if seg_i == int(n_seg) - 1
+                else min(total_r, (seg_i + 1) * step_r)
+            )
+            s_row = rc1.number_input(
+                "起始行" if lang == "zh" else "Start Row",
+                min_value=1,
+                max_value=max(1, total_r),
+                value=int(def_s),
+                key=f"{prefix_key}_r_start_{seg_i}",
+            )
+            e_row = rc2.number_input(
+                "结束行" if lang == "zh" else "End Row",
+                min_value=1,
+                max_value=max(1, total_r),
+                value=int(def_e),
+                key=f"{prefix_key}_r_end_{seg_i}",
+            )
+            time_ranges_cfg.append({
+                "name": b_lbl_in,
+                "start_row": int(s_row),
+                "end_row": int(e_row),
+            })
+
+  color_by_batch = st.sidebar.checkbox(
+      "按批次区分颜色查看" if lang == "zh" else "Color-Code by Batch",
+      value=True,
+      key=f"{prefix_key}_color_by_batch",
+  )
+  show_batch_markers = st.sidebar.checkbox(
+      "标注批次分界与名称" if lang == "zh" else "Show Batch Dividers & Labels",
+      value=True,
+      key=f"{prefix_key}_show_batch_markers",
+  )
+
+  return {
+      "mode_choice": mode_choice,
+      "manual_logic": manual_logic,
+      "file_custom_names": file_custom_names,
+      "time_col": time_col,
+      "time_ranges_cfg": time_ranges_cfg,
+      "color_by_batch": bool(color_by_batch),
+      "show_batch_markers": bool(show_batch_markers),
+  }
+
+
+def _overlay_batch_colors_and_labels(
+    ax, x_seq, batch_arr, plot_kind="scatter", y_vals=None, show_markers=True
+):
+  if batch_arr is None or len(batch_arr) != len(x_seq) or len(x_seq) == 0:
+    return [], []
+
+  ordered_batches = []
+  for b_val in batch_arr:
+    s_b = str(b_val)
+    if s_b not in ordered_batches:
+      ordered_batches.append(s_b)
+
+  batch_color_map = {
+      b_name: BATCH_COLORS[i % len(BATCH_COLORS)]
+      for i, b_name in enumerate(ordered_batches)
+  }
+
+  segments = []
+  cur_b = str(batch_arr[0])
+  start_i = 0
+  for i in range(1, len(batch_arr)):
+    b_cur = str(batch_arr[i])
+    if b_cur != cur_b:
+      segments.append((cur_b, start_i, i - 1))
+      cur_b = b_cur
+      start_i = i
+  segments.append((cur_b, start_i, len(batch_arr) - 1))
+
+  y_lo, y_hi = ax.get_ylim()
+  y_span = max(y_hi - y_lo, 1e-6)
+
+  for seg_idx, (b_name, i0, i1) in enumerate(segments):
+    col_b = batch_color_map[b_name]
+    x_seg = x_seq[i0 : i1 + 1]
+    if plot_kind == "mean" and y_vals is not None:
+      ax.plot(
+          x_seg,
+          y_vals[i0 : i1 + 1],
+          color=col_b,
+          lw=2.15,
+          alpha=0.92,
+          zorder=4,
+      )
+    elif plot_kind == "scatter" and y_vals is not None:
+      ax.scatter(
+          x_seg,
+          y_vals[i0 : i1 + 1],
+          color=col_b,
+          s=7.5,
+          alpha=0.72,
+          edgecolors="none",
+          zorder=3,
+      )
+
+    if show_markers:
+      if seg_idx > 0:
+        boundary_x = 0.5 * (float(x_seq[i0 - 1]) + float(x_seq[i0]))
+        ax.axvline(
+            boundary_x,
+            color="#64748B",
+            ls="--",
+            lw=0.85,
+            alpha=0.65,
+            zorder=2,
+        )
+      mid_x = 0.5 * (float(x_seq[i0]) + float(x_seq[i1]))
+      ax.text(
+          mid_x,
+          y_hi + 0.015 * y_span,
+          b_name,
+          ha="center",
+          va="bottom",
+          fontsize=8.2,
+          fontweight="bold",
+          color=col_b,
+          fontproperties=FONT_PROP,
+          clip_on=False,
+      )
+
+  if show_markers:
+    ax.set_ylim(y_lo, y_hi + 0.075 * y_span)
+
+  leg_handles = [
+      Line2D(
+          [0],
+          [0],
+          marker="o" if plot_kind != "mean" else "-",
+          color=batch_color_map[b_name] if plot_kind == "mean" else "none",
+          markerfacecolor=batch_color_map[b_name],
+          markeredgecolor=batch_color_map[b_name],
+          markersize=6.5,
+          lw=2.0,
+          label=f"批次: {b_name}",
+      )
+      for b_name in ordered_batches
+  ]
+  leg_labels = [f"批次: {b_name}" for b_name in ordered_batches]
+  return leg_handles, leg_labels
+
+
 # ==================== 中英文文案字典 ====================
 I18N = {
     "zh": {
@@ -1580,6 +2335,8 @@ def cached_time_series_png(
     ymin_val,
     ymax_val,
     show_outer_border,
+    color_by_batch=False,
+    show_batch_markers=True,
 ):
   fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=170)
   df_c = b["df_clean"]
@@ -1593,23 +2350,47 @@ def cached_time_series_png(
     x_seq = np.arange(1, len(df_c) + 1)
     x_label_text = "Filtered Sequence Index (1..N)"
 
-  markers = ["o", "s", "D", "^", "v", "<", ">", "p", "h", "X"]
-  palette = _get_distinct_palette(len(p_cols))
-  step_mark = max(1, len(x_seq) // 120)
+  has_batch_col = color_by_batch and ("_Batch_ID_" in df_c.columns)
+  batch_arr = df_c["_Batch_ID_"].to_numpy() if has_batch_col else None
 
-  for idx, col_name in enumerate(p_cols):
-    y_col = df_c[col_name].to_numpy(dtype=float)
-    ax.plot(
-        x_seq,
-        y_col,
-        color=palette[idx],
-        lw=1.15,
-        marker=markers[idx % len(markers)],
-        markersize=3.6,
-        markevery=step_mark,
-        alpha=0.88,
-        label=str(col_name),
-    )
+  if has_batch_col and batch_arr is not None and len(batch_arr) > 0:
+    ordered_b = []
+    for bv in batch_arr:
+      sb = str(bv)
+      if sb not in ordered_b:
+        ordered_b.append(sb)
+    b_cmap = {
+        bn: BATCH_COLORS[i % len(BATCH_COLORS)] for i, bn in enumerate(ordered_b)
+    }
+    for idx, col_name in enumerate(p_cols):
+      y_col = df_c[col_name].to_numpy(dtype=float)
+      for b_name in ordered_b:
+        b_mask = batch_arr == b_name
+        ax.plot(
+            x_seq[b_mask],
+            y_col[b_mask],
+            color=b_cmap[b_name],
+            lw=1.1,
+            alpha=0.82 if idx == 0 else 0.55,
+        )
+  else:
+    markers = ["o", "s", "D", "^", "v", "<", ">", "p", "h", "X"]
+    palette = _get_distinct_palette(len(p_cols))
+    step_mark = max(1, len(x_seq) // 120)
+
+    for idx, col_name in enumerate(p_cols):
+      y_col = df_c[col_name].to_numpy(dtype=float)
+      ax.plot(
+          x_seq,
+          y_col,
+          color=palette[idx],
+          lw=1.15,
+          marker=markers[idx % len(markers)],
+          markersize=3.6,
+          markevery=step_mark,
+          alpha=0.88,
+          label=str(col_name),
+      )
 
   ax.axhline(p_usl, color="#DC2626", ls="--", lw=1.15)
   ax.axhline(p_target, color="#DC2626", ls="--", lw=1.0, alpha=0.7)
@@ -1623,12 +2404,23 @@ def cached_time_series_png(
   ):
     ax.set_ylim(ymin_val, ymax_val)
 
+  extra_h, extra_l = [], []
+  if has_batch_col:
+    extra_h, extra_l = _overlay_batch_colors_and_labels(
+        ax,
+        x_seq,
+        batch_arr,
+        plot_kind="ts",
+        y_vals=None,
+        show_markers=show_batch_markers,
+    )
+
   width_scale = min(w_in / 11.0, 1.15)
   ax.set_title(
       title_str,
       fontsize=max(13.0, 15.0 * width_scale),
       fontweight="bold",
-      pad=13,
+      pad=18 if has_batch_col and show_batch_markers else 13,
       fontproperties=FONT_PROP,
   )
   ax.set_xlabel(x_label_text, fontsize=11.0, color="#374151")
@@ -1637,6 +2429,9 @@ def cached_time_series_png(
   _style_closed_axes(ax, grid_y=True, grid_x=True)
 
   handles, labels_ts = ax.get_legend_handles_labels()
+  if extra_h:
+    handles = list(handles) + extra_h
+    labels_ts = list(labels_ts) + extra_l
   _apply_full_legend(ax, handles, labels_ts, w_in, h_in)
 
   plt.tight_layout(pad=1.0)
@@ -1656,6 +2451,8 @@ def cached_scatter_series_png(
     ymax_val,
     point_size,
     show_outer_border,
+    color_by_batch=False,
+    show_batch_markers=True,
 ):
   fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=170)
   df_c = b["df_clean"]
@@ -1675,21 +2472,47 @@ def cached_scatter_series_png(
   else:
     pt_s = float(point_size)
 
-  markers = ["o", "s", "D", "^", "v", "<", ">", "p", "h", "X"]
-  palette = _get_distinct_palette(len(p_cols))
+  has_batch_col = color_by_batch and ("_Batch_ID_" in df_c.columns)
+  batch_arr = df_c["_Batch_ID_"].to_numpy() if has_batch_col else None
 
-  for idx, col_name in enumerate(p_cols):
-    y_col = df_c[col_name].to_numpy(dtype=float)
-    ax.scatter(
-        x_seq,
-        y_col,
-        color=palette[idx],
-        marker=markers[idx % len(markers)],
-        s=pt_s,
-        alpha=0.76,
-        edgecolors="none",
-        label=str(col_name),
-    )
+  if has_batch_col and batch_arr is not None and len(batch_arr) > 0:
+    ordered_b = []
+    for bv in batch_arr:
+      sb = str(bv)
+      if sb not in ordered_b:
+        ordered_b.append(sb)
+    b_cmap = {
+        bn: BATCH_COLORS[i % len(BATCH_COLORS)] for i, bn in enumerate(ordered_b)
+    }
+    for col_name in p_cols:
+      y_col = df_c[col_name].to_numpy(dtype=float)
+      for b_name in ordered_b:
+        b_mask = batch_arr == b_name
+        ax.scatter(
+            x_seq[b_mask],
+            y_col[b_mask],
+            color=b_cmap[b_name],
+            marker="o",
+            s=pt_s,
+            alpha=0.72,
+            edgecolors="none",
+        )
+  else:
+    markers = ["o", "s", "D", "^", "v", "<", ">", "p", "h", "X"]
+    palette = _get_distinct_palette(len(p_cols))
+
+    for idx, col_name in enumerate(p_cols):
+      y_col = df_c[col_name].to_numpy(dtype=float)
+      ax.scatter(
+          x_seq,
+          y_col,
+          color=palette[idx],
+          marker=markers[idx % len(markers)],
+          s=pt_s,
+          alpha=0.76,
+          edgecolors="none",
+          label=str(col_name),
+      )
 
   ax.axhline(p_usl, color="#DC2626", ls="--", lw=1.15)
   ax.axhline(p_target, color="#DC2626", ls="--", lw=1.0, alpha=0.7)
@@ -1703,12 +2526,23 @@ def cached_scatter_series_png(
   ):
     ax.set_ylim(ymin_val, ymax_val)
 
+  extra_h, extra_l = [], []
+  if has_batch_col:
+    extra_h, extra_l = _overlay_batch_colors_and_labels(
+        ax,
+        x_seq,
+        batch_arr,
+        plot_kind="scatter",
+        y_vals=None,
+        show_markers=show_batch_markers,
+    )
+
   width_scale = min(w_in / 11.0, 1.15)
   ax.set_title(
       title_str,
       fontsize=max(13.0, 15.0 * width_scale),
       fontweight="bold",
-      pad=13,
+      pad=18 if has_batch_col and show_batch_markers else 13,
       fontproperties=FONT_PROP,
   )
   ax.set_xlabel(x_label_text, fontsize=11.0, color="#374151")
@@ -1717,6 +2551,9 @@ def cached_scatter_series_png(
   _style_closed_axes(ax, grid_y=True, grid_x=True)
 
   handles, labels_sc = ax.get_legend_handles_labels()
+  if extra_h:
+    handles = list(handles) + extra_h
+    labels_sc = list(labels_sc) + extra_l
   _apply_full_legend(ax, handles, labels_sc, w_in, h_in)
 
   plt.tight_layout(pad=1.0)
@@ -1736,6 +2573,8 @@ def cached_row_mean_png(
     ymax_val,
     show_outer_border,
     lang="zh",
+    color_by_batch=False,
+    show_batch_markers=True,
 ):
   fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=170)
   fig.patch.set_facecolor("white")
@@ -1779,15 +2618,20 @@ def cached_row_mean_png(
       lw=1.85,
       zorder=2,
   )
-  ax.plot(
-      x_seq,
-      y_mean_series,
-      color=c_mean,
-      lw=2.05,
-      solid_joinstyle="miter",
-      solid_capstyle="butt",
-      zorder=3,
-  )
+
+  has_batch_col = color_by_batch and ("_Batch_ID_" in df_c.columns)
+  batch_arr = df_c["_Batch_ID_"].to_numpy() if has_batch_col else None
+
+  if not has_batch_col:
+    ax.plot(
+        x_seq,
+        y_mean_series,
+        color=c_mean,
+        lw=2.05,
+        solid_joinstyle="miter",
+        solid_capstyle="butt",
+        zorder=3,
+    )
 
   if (
       "Manual" in y_mode_opt
@@ -1808,6 +2652,17 @@ def cached_row_mean_png(
 
   if len(x_seq) >= 2 and x_seq[-1] > x_seq[0]:
     ax.set_xlim(x_seq[0], x_seq[-1])
+
+  extra_h, extra_l = [], []
+  if has_batch_col:
+    extra_h, extra_l = _overlay_batch_colors_and_labels(
+        ax,
+        x_seq,
+        batch_arr,
+        plot_kind="mean",
+        y_vals=y_mean_series,
+        show_markers=show_batch_markers,
+    )
 
   ax.spines["top"].set_visible(False)
   ax.spines["right"].set_visible(False)
@@ -1849,7 +2704,7 @@ def cached_row_mean_png(
       fontsize=title_fs,
       fontweight="normal",
       color=c_text,
-      pad=12,
+      pad=18 if has_batch_col and show_batch_markers else 12,
       fontproperties=FONT_PROP,
   )
 
@@ -1858,21 +2713,27 @@ def cached_row_mean_png(
         Line2D([0], [0], color=c_target, lw=2.2, label="目标值"),
         Line2D([0], [0], color=c_usl, lw=2.2, label="规格上限"),
         Line2D([0], [0], color=c_lsl, lw=2.2, label="规格下限"),
-        Line2D([0], [0], color=c_mean, lw=2.4, label="平均值"),
     ]
+    if not has_batch_col:
+      leg_items.append(Line2D([0], [0], color=c_mean, lw=2.4, label="平均值"))
+    else:
+      leg_items.extend(extra_h)
   else:
     leg_items = [
         Line2D([0], [0], color=c_target, lw=2.2, label="Target"),
         Line2D([0], [0], color=c_usl, lw=2.2, label="USL"),
         Line2D([0], [0], color=c_lsl, lw=2.2, label="LSL"),
-        Line2D([0], [0], color=c_mean, lw=2.4, label="Mean"),
     ]
+    if not has_batch_col:
+      leg_items.append(Line2D([0], [0], color=c_mean, lw=2.4, label="Mean"))
+    else:
+      leg_items.extend(extra_h)
 
   leg = ax.legend(
       handles=leg_items,
       loc="upper center",
       bbox_to_anchor=(0.5, -0.14),
-      ncol=4,
+      ncol=min(5, max(3, len(leg_items))),
       frameon=False,
       prop=FONT_PROP,
       fontsize=leg_fs,
@@ -1902,6 +2763,7 @@ def cached_v2_grouped_histogram_png(
     xmin_val=None,
     xmax_val=None,
     lang="zh",
+    color_by_batch=True,
 ):
   active_labels = [lbl for lbl in batch_labels_all if lbl in p_batch_dict]
   first_b = p_batch_dict[active_labels[0]]
@@ -1943,8 +2805,12 @@ def cached_v2_grouped_histogram_png(
         else vals_raw
     )
     vals_plot = vals_in if len(vals_in) >= 1 else vals_raw
-    col_fill = BATCH_COLORS[idx % len(BATCH_COLORS)]
-    col_edge = BATCH_EDGE_COLORS[idx % len(BATCH_EDGE_COLORS)]
+    if color_by_batch:
+      col_fill = BATCH_COLORS[idx % len(BATCH_COLORS)]
+      col_edge = BATCH_EDGE_COLORS[idx % len(BATCH_EDGE_COLORS)]
+    else:
+      col_fill = "#78A2CC"
+      col_edge = "#2B4C7E"
 
     counts_arr, _, _ = ax.hist(
         vals_plot,
@@ -2038,7 +2904,12 @@ def cached_v2_grouped_histogram_png(
 
 @st.cache_data(show_spinner=False)
 def cached_v2_multi_batch_comparison_png(
-    batch_labels_all, p_batch_dict, title_str, show_outer_border, lang="zh"
+    batch_labels_all,
+    p_batch_dict,
+    title_str,
+    show_outer_border,
+    lang="zh",
+    color_by_batch=True,
 ):
   active_labels = [lbl for lbl in batch_labels_all if lbl in p_batch_dict]
   first_b = p_batch_dict[active_labels[0]]
@@ -2061,7 +2932,7 @@ def cached_v2_multi_batch_comparison_png(
 
   for idx, lbl in enumerate(active_labels):
     b = p_batch_dict[lbl]
-    col = BATCH_COLORS[idx % len(BATCH_COLORS)]
+    col = BATCH_COLORS[idx % len(BATCH_COLORS)] if color_by_batch else "#1F64B8"
     s_ov = b["std_overall"]
     if s_ov > 1e-12:
       ax_dist.plot(
@@ -2225,7 +3096,12 @@ def cached_v2_multi_batch_comparison_png(
 
 @st.cache_data(show_spinner=False)
 def cached_v2_multi_batch_mean_trend_png(
-    batch_labels_all, p_batch_dict, title_str, show_outer_border, lang="zh"
+    batch_labels_all,
+    p_batch_dict,
+    title_str,
+    show_outer_border,
+    lang="zh",
+    color_by_batch=True,
 ):
   active_labels = [lbl for lbl in batch_labels_all if lbl in p_batch_dict]
   first_b = p_batch_dict[active_labels[0]]
@@ -2239,10 +3115,11 @@ def cached_v2_multi_batch_mean_trend_png(
     y_m = p_batch_dict[lbl]["df_clean"]["_Row_Mean_"].to_numpy(dtype=float)
     x_s = np.arange(1, len(y_m) + 1)
     max_len = max(max_len, len(y_m))
+    col_b = BATCH_COLORS[idx % len(BATCH_COLORS)] if color_by_batch else "#1F64B8"
     ax.plot(
         x_s,
         y_m,
-        color=BATCH_COLORS[idx % len(BATCH_COLORS)],
+        color=col_b,
         lw=1.9,
         alpha=0.88,
         label=lbl,
@@ -2366,7 +3243,6 @@ def _render_flat_spec_editor(
   return widget_refs
 
 
-# ==================== 平铺式项目名称栏（无下拉折叠框，参照 V1.0） ====================
 def _render_flat_group_names_panel(
     ready_projects,
     confirmed_dict,
@@ -2475,6 +3351,7 @@ def run_v1_app():
 
   stacked_parts = []
   used_sources = []
+  source_items_v1 = []
   for item in file_sheets_list:
     s_map = item["sheets"]
     if selected_sheet in s_map:
@@ -2496,35 +3373,97 @@ def run_v1_app():
     )
     part_df.insert(0, "File_Row", np.arange(1, len(part_df) + 1))
     part_df.insert(0, "Source_Batch", src_label)
+    part_df.insert(0, "_Source_File_", item["name"])
     stacked_parts.append(part_df)
     used_sources.append(f"{src_label} ({len(part_df)})")
+    source_items_v1.append({"id": item["name"], "display": item["name"]})
 
   if not stacked_parts:
     st.error("No valid data found in selected sheet.")
     st.stop()
 
-  df_raw = pd.concat(stacked_parts, ignore_index=True)
+  df_temp_all = pd.concat(stacked_parts, ignore_index=True).dropna(how="all").reset_index(drop=True)
+  files_sig = "||".join(
+      f"{it['name']}:{len(it['sheets'])}" for it in file_sheets_list
+  )
+  dataset_key = f"{files_sig}::{selected_sheet}::{len(df_temp_all)}"
+
+  batch_cfg_v1 = _render_batch_identification_controls(
+      prefix_key=f"v1_bcfg_{dataset_key}",
+      df_sample=df_temp_all,
+      source_items=source_items_v1,
+      lang=lang,
+      allow_mode=True,
+  )
+
+  assigned_temp = _assign_batches_to_df(
+      df_temp_all,
+      mode_choice=batch_cfg_v1["mode_choice"],
+      manual_logic_choice=batch_cfg_v1["manual_logic"],
+      file_custom_names=batch_cfg_v1["file_custom_names"],
+      time_col=batch_cfg_v1["time_col"],
+      time_ranges_cfg=batch_cfg_v1["time_ranges_cfg"],
+      default_fallback_label=os.path.splitext(file_sheets_list[0]["name"])[0],
+  )
+
+  # 按批次拆分并提取检测时间排序 + 手动调整顺序与时间
+  batch_slice_items = []
+  seen_b_labels = []
+  for b_val in assigned_temp["_Batch_ID_"].astype(str):
+    if b_val not in seen_b_labels:
+      seen_b_labels.append(b_val)
+  for b_lbl in seen_b_labels:
+    sub_b_df = assigned_temp[assigned_temp["_Batch_ID_"].astype(str) == b_lbl].copy().reset_index(drop=True)
+    batch_slice_items.append({"label": b_lbl, "df": sub_b_df})
+
+  ordered_slices, batch_time_meta_v1 = _sort_and_adjust_batches(
+      batch_items=batch_slice_items,
+      prefix_key=f"v1_bsort_{dataset_key}",
+      lang=lang,
+      time_anchor="min",
+  )
+
+  final_batch_order = [str(it["label"]) for it in ordered_slices]
+  df_raw = pd.concat([it["df"] for it in ordered_slices], ignore_index=True)
   df_raw = df_raw.dropna(how="all").reset_index(drop=True)
   df_raw.insert(0, "Row_Index", np.arange(1, len(df_raw) + 1))
+  df_raw["_Batch_ID_"] = pd.Categorical(
+      df_raw["_Batch_ID_"].astype(str),
+      categories=final_batch_order,
+      ordered=True,
+  )
 
   stacked_banner = None
-  if len(stacked_parts) > 1:
+  if len(stacked_parts) > 1 or len(final_batch_order) > 1 or batch_cfg_v1["mode_choice"] == "manual":
+    b_summary_str = " → ".join(final_batch_order[:12]) + (
+        f" 等共 {len(final_batch_order)} 个批次"
+        if len(final_batch_order) > 12
+        else ""
+    )
     if lang == "zh":
       stacked_banner = (
           f"<strong>多批次堆叠合并状态：</strong>已将"
           f" <strong>{len(stacked_parts)} 个文件</strong> 纵向堆叠，"
-          f"合计 <strong>{len(df_raw)} 行</strong>（{' → '.join(used_sources)}）。"
+          f"合计 <strong>{len(df_raw)} 行</strong>（{' → '.join(used_sources)}）；"
+          f"当前批次顺序：<strong>{b_summary_str}</strong>。"
       )
     else:
       stacked_banner = (
           f"<strong>Stacked Files:</strong> Merged"
           f" <strong>{len(stacked_parts)} files</strong> vertically, total"
-          f" <strong>{len(df_raw)} rows</strong> ({' → '.join(used_sources)})."
+          f" <strong>{len(df_raw)} rows</strong> ({' → '.join(used_sources)});"
+          f" Batch Order: <strong>{b_summary_str}</strong>."
       )
 
   numeric_cols_all = []
   for col in df_raw.columns:
-    if col in ("Row_Index", "File_Row", "Source_Batch"):
+    if col in (
+        "Row_Index",
+        "File_Row",
+        "Source_Batch",
+        "_Source_File_",
+        "_Batch_ID_",
+    ):
       continue
     converted = pd.to_numeric(df_raw[col], errors="coerce")
     non_null = df_raw[col].notna().sum()
@@ -2544,11 +3483,6 @@ def run_v1_app():
     measurement_candidates = numeric_cols_all
 
   _, inferred_groups = infer_parameter_groups(measurement_candidates)
-
-  files_sig = "||".join(
-      f"{it['name']}:{len(it['sheets'])}" for it in file_sheets_list
-  )
-  dataset_key = f"{files_sig}::{selected_sheet}::{len(df_raw)}"
 
   if st.session_state.get("v1_active_dataset_key") != dataset_key:
     st.session_state["v1_active_dataset_key"] = dataset_key
@@ -3067,6 +4001,9 @@ def run_v1_app():
     })
   st.dataframe(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
 
+  v1_color_by_batch = batch_cfg_v1["color_by_batch"]
+  v1_show_batch_markers = batch_cfg_v1["show_batch_markers"]
+
   if len(ready_projects) > 1:
     zip_state_key = f"v1_zip_bytes_{dataset_key}"
     zip_sig_key = f"v1_zip_sig_{dataset_key}"
@@ -3075,7 +4012,7 @@ def run_v1_app():
             f"{pn}:{project_bundles[pn]['fp']}:{confirmed_base_titles.get(pn, pn)}"
             for pn in ready_projects
         )
-        + f"|border={show_outer_border}|lang={lang}"
+        + f"|border={show_outer_border}|lang={lang}|cbb={v1_color_by_batch}|sbm={v1_show_batch_markers}"
     )
     if st.button(t("zip_btn_v1"), key=f"v1_prep_zip_{dataset_key}"):
       zip_buf = io.BytesIO()
@@ -3120,6 +4057,8 @@ def run_v1_app():
                   None,
                   None,
                   show_outer_border,
+                  v1_color_by_batch,
+                  v1_show_batch_markers,
               ),
           )
           zf.writestr(
@@ -3136,6 +4075,8 @@ def run_v1_app():
                   None,
                   None,
                   show_outer_border,
+                  v1_color_by_batch,
+                  v1_show_batch_markers,
               ),
           )
           zf.writestr(
@@ -3152,6 +4093,8 @@ def run_v1_app():
                   None,
                   show_outer_border,
                   lang=lang,
+                  color_by_batch=v1_color_by_batch,
+                  show_batch_markers=v1_show_batch_markers,
               ),
           )
       st.session_state[zip_state_key] = zip_buf.getvalue()
@@ -3316,6 +4259,8 @@ def run_v1_app():
             ts_ymin,
             ts_ymax,
             show_outer_border,
+            v1_color_by_batch,
+            v1_show_batch_markers,
         )
         st.image(png_ts, width=ts_px)
         render_chart_action_bar(
@@ -3380,6 +4325,8 @@ def run_v1_app():
             sc_ymax,
             sc_pt_size,
             show_outer_border,
+            v1_color_by_batch,
+            v1_show_batch_markers,
         )
         st.image(png_sc, width=sc_px)
         render_chart_action_bar(
@@ -3433,6 +4380,8 @@ def run_v1_app():
             mean_ymax,
             show_outer_border,
             lang=lang,
+            color_by_batch=v1_color_by_batch,
+            show_batch_markers=v1_show_batch_markers,
         )
         st.image(png_mean, width=mean_px)
         render_chart_action_bar(
@@ -3687,7 +4636,7 @@ def run_v2_app():
       st.warning(t("hint_v2_one"))
     st.stop()
 
-  batch_entries = []
+  raw_file_items = []
   for f_idx, up_file in enumerate(uploaded_files):
     try:
       s_dict = load_workbook_sheets(up_file.getvalue(), up_file.name)
@@ -3703,27 +4652,146 @@ def run_v2_app():
     )
     df_clean_raw, num_cols = _v2_prepare_clean_raw_df(s_dict[chosen_sheet])
     if df_clean_raw is None or not num_cols:
-      st.error(
-          f"[{up_file.name} - {chosen_sheet}] No numeric columns found."
-      )
+      st.error(f"[{up_file.name} - {chosen_sheet}] No numeric columns found.")
       st.stop()
-
-    prefix_b = "批次" if lang == "zh" else "Batch "
-    batch_label = f"{prefix_b}{f_idx + 1}: {os.path.splitext(up_file.name)[0]}"
-    if any(b["label"] == batch_label for b in batch_entries):
-      batch_label = f"{batch_label} (#{f_idx + 1})"
-
-    batch_entries.append({
+    df_clean_raw["_Source_File_"] = up_file.name
+    raw_file_items.append({
         "idx": f_idx,
         "file_name": up_file.name,
         "sheet": chosen_sheet,
-        "label": batch_label,
         "df_raw": df_clean_raw,
         "numeric_cols": num_cols,
         "spec_info": detect_spec_from_columns(
             df_clean_raw, df_clean_raw.columns
         ),
     })
+
+  source_items_v2 = [
+      {"id": it["file_name"], "display": it["file_name"]}
+      for it in raw_file_items
+  ]
+  v2_dataset_pre_key = "||".join(
+      f"{it['file_name']}::{it['sheet']}" for it in raw_file_items
+  )
+  batch_cfg_v2 = _render_batch_identification_controls(
+      prefix_key=f"v2_bcfg_{v2_dataset_pre_key}",
+      df_sample=raw_file_items[0]["df_raw"],
+      source_items=source_items_v2,
+      lang=lang,
+      allow_mode=True,
+  )
+
+  batch_entries = []
+  if (
+      batch_cfg_v2["mode_choice"] == "manual"
+      and batch_cfg_v2["manual_logic"] == "by_time_range"
+  ):
+    merged_for_time = pd.concat(
+        [it["df_raw"] for it in raw_file_items], ignore_index=True
+    ).reset_index(drop=True)
+    merged_for_time["Row_Index"] = np.arange(1, len(merged_for_time) + 1)
+    assigned_df = _assign_batches_to_df(
+        merged_for_time,
+        mode_choice="manual",
+        manual_logic_choice="by_time_range",
+        time_col=batch_cfg_v2["time_col"],
+        time_ranges_cfg=batch_cfg_v2["time_ranges_cfg"],
+        default_fallback_label="Time_Batch_1",
+    )
+    unique_t_batches = list(dict.fromkeys(assigned_df["_Batch_ID_"].astype(str)))
+    for t_idx, b_lbl in enumerate(unique_t_batches):
+      sub_df = (
+          assigned_df[assigned_df["_Batch_ID_"] == b_lbl]
+          .copy()
+          .reset_index(drop=True)
+      )
+      sub_df["Row_Index"] = np.arange(1, len(sub_df) + 1)
+      batch_entries.append({
+          "idx": t_idx,
+          "file_name": b_lbl,
+          "sheet": raw_file_items[0]["sheet"],
+          "label": b_lbl,
+          "df_raw": sub_df,
+          "numeric_cols": raw_file_items[0]["numeric_cols"],
+          "spec_info": raw_file_items[0]["spec_info"],
+      })
+  else:
+    grouped_slices = {}
+    grouped_order = []
+    for f_idx, it in enumerate(raw_file_items):
+      if batch_cfg_v2["mode_choice"] == "auto_filename":
+        b_id, _, _ = extract_batch_from_filename(it["file_name"])
+        lbl = b_id
+      else:
+        custom_n = batch_cfg_v2["file_custom_names"].get(
+            it["file_name"], os.path.splitext(it["file_name"])[0]
+        )
+        prefix_b = "批次" if lang == "zh" else "Batch "
+        lbl = f"{prefix_b}{f_idx + 1}: {custom_n}"
+      if lbl not in grouped_slices:
+        grouped_slices[lbl] = []
+        grouped_order.append(lbl)
+      grouped_slices[lbl].append(it)
+
+    for b_idx, lbl in enumerate(grouped_order):
+      items_in_b = grouped_slices[lbl]
+      if len(items_in_b) == 1:
+        base_it = items_in_b[0]
+        df_b = base_it["df_raw"].copy().reset_index(drop=True)
+        df_b["Row_Index"] = np.arange(1, len(df_b) + 1)
+        batch_entries.append({
+            "idx": b_idx,
+            "file_name": base_it["file_name"],
+            "sheet": base_it["sheet"],
+            "label": lbl,
+            "df_raw": df_b,
+            "numeric_cols": base_it["numeric_cols"],
+            "spec_info": base_it["spec_info"],
+        })
+      else:
+        df_b = pd.concat(
+            [x["df_raw"] for x in items_in_b], ignore_index=True
+        ).reset_index(drop=True)
+        df_b["Row_Index"] = np.arange(1, len(df_b) + 1)
+        batch_entries.append({
+            "idx": b_idx,
+            "file_name": "+".join(x["file_name"] for x in items_in_b),
+            "sheet": items_in_b[0]["sheet"],
+            "label": lbl,
+            "df_raw": df_b,
+            "numeric_cols": items_in_b[0]["numeric_cols"],
+            "spec_info": items_in_b[0]["spec_info"],
+        })
+
+  if len(batch_entries) < 2:
+    st.warning(
+        "当前批次划分后仅有 1 个批次，请调整时间范围或文件批次设置以生成至少 2 个批次进行对比。"
+        if lang == "zh"
+        else (
+            "Only 1 batch formed after grouping; adjust time ranges or file"
+            " batch names to get at least 2 batches."
+        )
+    )
+    st.stop()
+
+  # V2.0 按检测时间默认排序 + 支持手动调整时间与顺序
+  v2_sort_inputs = [
+      {"label": b["label"], "df": b["df_raw"]} for b in batch_entries
+  ]
+  ordered_v2_slices, _ = _sort_and_adjust_batches(
+      batch_items=v2_sort_inputs,
+      prefix_key=f"v2_bsort_{v2_dataset_pre_key}",
+      lang=lang,
+      time_anchor="min",
+  )
+  entry_by_lbl = {b["label"]: b for b in batch_entries}
+  batch_entries = [
+      entry_by_lbl[s["label"]]
+      for s in ordered_v2_slices
+      if s["label"] in entry_by_lbl
+  ]
+  for idx_new, b_e in enumerate(batch_entries):
+    b_e["idx"] = idx_new
 
   common_numeric_cols = [
       c
@@ -3760,8 +4828,9 @@ def run_v2_app():
 
   _, inferred_groups = infer_parameter_groups(measurement_candidates)
 
-  dataset_key = "||".join(
-      f"{b['file_name']}::{b['sheet']}" for b in batch_entries
+  dataset_key = (
+      "||".join(f"{b['file_name']}::{b['sheet']}" for b in batch_entries)
+      + f"::bmode={batch_cfg_v2['mode_choice']}:{batch_cfg_v2['manual_logic']}"
   )
 
   if st.session_state.get("v2_active_dataset_key") != dataset_key:
@@ -4228,6 +5297,8 @@ def run_v2_app():
 
   st.dataframe(pd.DataFrame(cmp_rows), width="stretch", hide_index=True)
 
+  v2_color_by_batch = batch_cfg_v2["color_by_batch"]
+
   v2_zip_state_key = f"v2_zip_bytes_{dataset_key}"
   v2_zip_sig_key = f"v2_zip_sig_{dataset_key}"
   v2_cur_zip_sig = (
@@ -4235,7 +5306,7 @@ def run_v2_app():
           f"{pn}:{','.join(bundles_by_project[pn][bl]['fp'] for bl in bundles_by_project[pn])}:{confirmed_v2_base_titles.get(pn, pn)}"
           for pn in ready_projects
       )
-      + f"|border={show_outer_border}|lang={lang}"
+      + f"|border={show_outer_border}|lang={lang}|cbb={v2_color_by_batch}"
   )
   if st.button(t("zip_btn_v2"), key=f"v2_prep_zip_{dataset_key}"):
     zip_buf = io.BytesIO()
@@ -4256,6 +5327,7 @@ def run_v2_app():
                 t_cmp,
                 show_outer_border,
                 lang=lang,
+                color_by_batch=v2_color_by_batch,
             ),
         )
         zf.writestr(
@@ -4273,6 +5345,7 @@ def run_v2_app():
                 None,
                 None,
                 lang=lang,
+                color_by_batch=v2_color_by_batch,
             ),
         )
         for b_lbl, b_obj in bundles_by_project[p_name].items():
@@ -4333,7 +5406,12 @@ def run_v2_app():
 
       with sub_cmp:
         png_cmp = cached_v2_multi_batch_comparison_png(
-            batch_labels_all, p_batch_map, t_cmp, show_outer_border, lang=lang
+            batch_labels_all,
+            p_batch_map,
+            t_cmp,
+            show_outer_border,
+            lang=lang,
+            color_by_batch=v2_color_by_batch,
         )
         st.image(png_cmp, width=980)
         render_chart_action_bar(
@@ -4404,6 +5482,7 @@ def run_v2_app():
             hist_xmin,
             hist_xmax,
             lang=lang,
+            color_by_batch=v2_color_by_batch,
         )
         st.image(png_hist, width=980)
         render_chart_action_bar(
@@ -4419,6 +5498,7 @@ def run_v2_app():
             t_mean_title,
             show_outer_border,
             lang=lang,
+            color_by_batch=v2_color_by_batch,
         )
         st.image(png_mt, width=1020)
         render_chart_action_bar(
@@ -4428,7 +5508,6 @@ def run_v2_app():
         )
 
       with sub_single:
-        # 批次直接平铺展示（不再藏在下拉框里）
         batch_tabs = st.tabs(available_b_labels)
         for b_tab, chosen_b_lbl in zip(batch_tabs, available_b_labels):
           with b_tab:
