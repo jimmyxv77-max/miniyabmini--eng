@@ -258,54 +258,45 @@ def _sort_and_adjust_batches(
       if tc not in all_time_cols:
         all_time_cols.append(tc)
 
-  chosen_t_col = None
-  if all_time_cols:
-    with st.sidebar.expander(
-        "批次检测时间与展示顺序调整"
-        if lang == "zh"
-        else "Batch Time & Display Order",
-        expanded=True,
-    ):
-      chosen_t_col = st.selectbox(
-          "检测时间列" if lang == "zh" else "Detection Time Column",
-          options=all_time_cols,
-          index=0,
-          key=f"{prefix_key}_det_time_col",
-      )
-      anchor_opt = st.radio(
-          "排序时间基准" if lang == "zh" else "Time Anchor",
-          options=["min", "mean", "max"],
-          horizontal=True,
-          format_func=lambda x: {
-              "min": ("最早检测时间" if lang == "zh" else "Earliest"),
-              "mean": ("平均检测时间" if lang == "zh" else "Mean"),
-              "max": ("最晚检测时间" if lang == "zh" else "Latest"),
-          }[x],
-          key=f"{prefix_key}_time_anchor",
-      )
-      return _render_time_and_order_controls(
-          batch_items=batch_items,
-          prefix_key=prefix_key,
-          lang=lang,
-          time_anchor=anchor_opt,
-          preferred_col=chosen_t_col,
-          in_expander=True,
-      )
-  else:
-    with st.sidebar.expander(
-        "批次检测时间与展示顺序调整"
-        if lang == "zh"
-        else "Batch Time & Display Order",
-        expanded=True,
-    ):
-      return _render_time_and_order_controls(
-          batch_items=batch_items,
-          prefix_key=prefix_key,
-          lang=lang,
-          time_anchor=time_anchor,
-          preferred_col=None,
-          in_expander=True,
-      )
+  exp_title = (
+      "批次检测时间与展示顺序调整"
+      if lang == "zh"
+      else "Batch Time & Display Order"
+  )
+  with st.sidebar.expander(exp_title, expanded=False):
+    chosen_t_col = (
+        st.selectbox(
+            "检测时间列" if lang == "zh" else "Detection Time Column",
+            options=all_time_cols,
+            index=0,
+            key=f"{prefix_key}_det_time_col",
+        )
+        if all_time_cols
+        else None
+    )
+    anchor_opt = (
+        st.radio(
+            "排序时间基准" if lang == "zh" else "Time Anchor",
+            options=["min", "mean", "max"],
+            horizontal=True,
+            format_func=lambda x: {
+                "min": ("最早检测时间" if lang == "zh" else "Earliest"),
+                "mean": ("平均检测时间" if lang == "zh" else "Mean"),
+                "max": ("最晚检测时间" if lang == "zh" else "Latest"),
+            }[x],
+            key=f"{prefix_key}_time_anchor",
+        )
+        if all_time_cols
+        else time_anchor
+    )
+    return _render_time_and_order_controls(
+        batch_items=batch_items,
+        prefix_key=prefix_key,
+        lang=lang,
+        time_anchor=anchor_opt,
+        preferred_col=chosen_t_col,
+        in_expander=True,
+    )
 
 
 def _render_time_and_order_controls(
@@ -547,215 +538,221 @@ def _render_batch_identification_controls(
     lang="zh",
     allow_mode=True,
 ):
-  st.sidebar.markdown("---")
-  st.sidebar.markdown(
-      "**批次识别与颜色查看** / **Batch ID & Color View**"
-      if lang == "zh"
-      else "**Batch Identification & Color View**"
-  )
-
   auto_results = [
       (it["display"], extract_batch_from_filename(it["display"]))
       for it in source_items
   ]
   unconfident_files = [disp for disp, (_, _, ok) in auto_results if not ok]
 
-  if allow_mode:
-    mode_options = ["auto_filename", "manual"]
-    mode_labels = {
-        "auto_filename": (
-            "自动按文件名识别（批次+卷号）"
-            if lang == "zh"
-            else "Auto by Filename (Batch+Roll)"
-        ),
-        "manual": (
-            "手动区分批次（文件 / 时间范围）"
-            if lang == "zh"
-            else "Manual Batch Grouping"
-        ),
-    }
-    default_mode_idx = 1 if unconfident_files else 0
-    mode_choice = st.sidebar.selectbox(
-        "批次识别方式" if lang == "zh" else "Batch Recognition Mode",
-        options=mode_options,
-        index=default_mode_idx,
-        format_func=lambda x: mode_labels[x],
-        key=f"{prefix_key}_batch_mode",
-    )
-  else:
-    mode_choice = "auto_filename"
+  sec_title = (
+      "批次识别与颜色查看 / Batch ID & Color View"
+      if lang == "zh"
+      else "Batch Identification & Color View"
+  )
 
-  if mode_choice == "auto_filename" and auto_results:
-    preview_lines = []
-    for disp, (b_id, r_tag, ok) in auto_results[:6]:
-      r_str = f" · 卷:{r_tag}" if r_tag else ""
-      tag_ok = (
-          ""
-          if ok
-          else (" [未明确识别，建议手动]" if lang == "zh" else " [Ambiguous]")
+  with st.sidebar.expander(sec_title, expanded=False):
+    if allow_mode:
+      mode_options = ["auto_filename", "manual"]
+      mode_labels = {
+          "auto_filename": (
+              "自动按文件名识别（批次+卷号）"
+              if lang == "zh"
+              else "Auto by Filename (Batch+Roll)"
+          ),
+          "manual": (
+              "手动区分批次（文件 / 时间范围）"
+              if lang == "zh"
+              else "Manual Batch Grouping"
+          ),
+      }
+      default_mode_idx = 1 if unconfident_files else 0
+      mode_choice = st.selectbox(
+          "批次识别方式" if lang == "zh" else "Batch Recognition Mode",
+          options=mode_options,
+          index=default_mode_idx,
+          format_func=lambda x: mode_labels[x],
+          key=f"{prefix_key}_batch_mode",
       )
-      preview_lines.append(f"`{disp}` → **{b_id}**{r_str}{tag_ok}")
-    st.sidebar.caption(
-        "文件名识别预览：\n\n" + "  \n".join(preview_lines)
-        if lang == "zh"
-        else "Filename preview:\n\n" + "  \n".join(preview_lines)
-    )
-
-  manual_logic = "by_file"
-  file_custom_names = {}
-  time_col = "__ROW_SEQ__"
-  time_ranges_cfg = []
-
-  if mode_choice == "manual":
-    manual_logic = st.sidebar.radio(
-        "手动批次划分逻辑" if lang == "zh" else "Manual Grouping Logic",
-        options=["by_file", "by_time_range"],
-        format_func=lambda x: (
-            ("按不同文件区分批次" if lang == "zh" else "One Batch per File")
-            if x == "by_file"
-            else (
-                "按时间范围区分批次" if lang == "zh" else "Group by Time Range"
-            )
-        ),
-        key=f"{prefix_key}_manual_logic",
-    )
-
-    if manual_logic == "by_file":
-      with st.sidebar.expander(
-          "设定各文件对应批次名称" if lang == "zh" else "Assign Batch per File",
-          expanded=True,
-      ):
-        for idx_s, it in enumerate(source_items):
-          c_name = st.text_input(
-              f"文件 {idx_s + 1}: {it['display']}",
-              value=it["display"],
-              key=f"{prefix_key}_file_batch_name_{idx_s}_{it['id']}",
-          )
-          file_custom_names[it["id"]] = c_name.strip() or it["display"]
-          file_custom_names[it["display"]] = c_name.strip() or it["display"]
-
     else:
-      det_col, _ = _detect_datetime_column(df_sample)
-      col_candidates = (
-          [det_col]
-          + [c for c in df_sample.columns if c != det_col and c != "_Batch_ID_"]
-          if det_col
-          else [c for c in df_sample.columns if c != "_Batch_ID_"]
-      )
-      col_options = ["__ROW_SEQ__"] + col_candidates
-      time_col = st.sidebar.selectbox(
-          "时间列（无时间列则按序号区间）"
+      mode_choice = "auto_filename"
+
+    if mode_choice == "auto_filename" and auto_results:
+      preview_lines = []
+      for disp, (b_id, r_tag, ok) in auto_results[:6]:
+        r_str = f" · 卷:{r_tag}" if r_tag else ""
+        tag_ok = (
+            ""
+            if ok
+            else (" [未明确识别，建议手动]" if lang == "zh" else " [Ambiguous]")
+        )
+        preview_lines.append(f"`{disp}` → **{b_id}**{r_str}{tag_ok}")
+      st.caption(
+          "文件名识别预览：\n\n" + "  \n".join(preview_lines)
           if lang == "zh"
-          else "Time Column (or Row Seq)",
-          options=col_options,
-          index=1 if det_col else 0,
-          format_func=lambda c: (
-              ("行序号区间 (Row_Index)" if lang == "zh" else "Row Index Range")
-              if c == "__ROW_SEQ__"
-              else str(c)
-          ),
-          key=f"{prefix_key}_time_col",
+          else "Filename preview:\n\n" + "  \n".join(preview_lines)
       )
 
-      n_seg = st.sidebar.number_input(
-          "划分时间/区间段数" if lang == "zh" else "Number of Time Ranges",
-          min_value=1,
-          max_value=20,
-          value=min(
-              3, max(1, len(source_items) if len(source_items) > 1 else 2)
+    manual_logic = "by_file"
+    file_custom_names = {}
+    time_col = "__ROW_SEQ__"
+    time_ranges_cfg = []
+
+    if mode_choice == "manual":
+      manual_logic = st.radio(
+          "手动批次划分逻辑" if lang == "zh" else "Manual Grouping Logic",
+          options=["by_file", "by_time_range"],
+          format_func=lambda x: (
+              ("按不同文件区分批次" if lang == "zh" else "One Batch per File")
+              if x == "by_file"
+              else (
+                  "按时间范围区分批次" if lang == "zh" else "Group by Time Range"
+              )
           ),
-          step=1,
-          key=f"{prefix_key}_time_seg_cnt",
+          key=f"{prefix_key}_manual_logic",
       )
 
-      with st.sidebar.expander(
-          "配置各时间范围批次" if lang == "zh" else "Configure Time Ranges",
-          expanded=True,
-      ):
-        if time_col != "__ROW_SEQ__" and time_col in df_sample.columns:
-          dt_series = pd.to_datetime(
-              df_sample[time_col], errors="coerce"
-          ).dropna()
-          min_t_str = (
-              dt_series.min().strftime("%Y-%m-%d %H:%M:%S")
-              if not dt_series.empty
-              else "2026-01-01 00:00:00"
-          )
-          max_t_str = (
-              dt_series.max().strftime("%Y-%m-%d %H:%M:%S")
-              if not dt_series.empty
-              else "2026-12-31 23:59:59"
-          )
-          for seg_i in range(int(n_seg)):
-            st.markdown(f"**时段 {seg_i + 1}**")
-            b_lbl_in = st.text_input(
-                "批次名称" if lang == "zh" else "Batch Name",
-                value=f"T_Batch_{seg_i + 1}",
-                key=f"{prefix_key}_t_name_{seg_i}",
+      if manual_logic == "by_file":
+        with st.expander(
+            "设定各文件对应批次名称" if lang == "zh" else "Assign Batch per File",
+            expanded=False,
+        ):
+          for idx_s, it in enumerate(source_items):
+            c_name = st.text_input(
+                f"文件 {idx_s + 1}: {it['display']}",
+                value=it["display"],
+                key=f"{prefix_key}_file_batch_name_{idx_s}_{it['id']}",
             )
-            tc1, tc2 = st.columns(2)
-            t_s_in = tc1.text_input(
-                "开始时间" if lang == "zh" else "Start",
-                value=min_t_str if seg_i == 0 else "",
-                key=f"{prefix_key}_t_start_{seg_i}",
-            )
-            t_e_in = tc2.text_input(
-                "结束时间" if lang == "zh" else "End",
-                value=max_t_str if seg_i == int(n_seg) - 1 else "",
-                key=f"{prefix_key}_t_end_{seg_i}",
-            )
-            time_ranges_cfg.append({
-                "name": b_lbl_in,
-                "start": t_s_in.strip() or None,
-                "end": t_e_in.strip() or None,
-            })
-        else:
-          total_r = max(1, len(df_sample))
-          step_r = max(1, total_r // int(n_seg))
-          for seg_i in range(int(n_seg)):
-            st.markdown(f"**区间 {seg_i + 1}**")
-            b_lbl_in = st.text_input(
-                "批次名称" if lang == "zh" else "Batch Name",
-                value=f"Range_Batch_{seg_i + 1}",
-                key=f"{prefix_key}_r_name_{seg_i}",
-            )
-            rc1, rc2 = st.columns(2)
-            def_s = seg_i * step_r + 1
-            def_e = (
-                total_r
-                if seg_i == int(n_seg) - 1
-                else min(total_r, (seg_i + 1) * step_r)
-            )
-            s_row = rc1.number_input(
-                "起始行" if lang == "zh" else "Start Row",
-                min_value=1,
-                max_value=max(1, total_r),
-                value=int(def_s),
-                key=f"{prefix_key}_r_start_{seg_i}",
-            )
-            e_row = rc2.number_input(
-                "结束行" if lang == "zh" else "End Row",
-                min_value=1,
-                max_value=max(1, total_r),
-                value=int(def_e),
-                key=f"{prefix_key}_r_end_{seg_i}",
-            )
-            time_ranges_cfg.append({
-                "name": b_lbl_in,
-                "start_row": int(s_row),
-                "end_row": int(e_row),
-            })
+            file_custom_names[it["id"]] = c_name.strip() or it["display"]
+            file_custom_names[it["display"]] = c_name.strip() or it["display"]
 
-  color_by_batch = st.sidebar.checkbox(
-      "按批次区分颜色查看" if lang == "zh" else "Color-Code by Batch",
-      value=True,
-      key=f"{prefix_key}_color_by_batch",
-  )
-  show_batch_markers = st.sidebar.checkbox(
-      "标注批次分界与名称" if lang == "zh" else "Show Batch Dividers & Labels",
-      value=True,
-      key=f"{prefix_key}_show_batch_markers",
-  )
+      else:
+        det_col, _ = _detect_datetime_column(df_sample)
+        col_candidates = (
+            [det_col]
+            + [
+                c
+                for c in df_sample.columns
+                if c != det_col and c != "_Batch_ID_"
+            ]
+            if det_col
+            else [c for c in df_sample.columns if c != "_Batch_ID_"]
+        )
+        col_options = ["__ROW_SEQ__"] + col_candidates
+        time_col = st.selectbox(
+            "时间列（无时间列则按序号区间）"
+            if lang == "zh"
+            else "Time Column (or Row Seq)",
+            options=col_options,
+            index=1 if det_col else 0,
+            format_func=lambda c: (
+                ("行序号区间 (Row_Index)" if lang == "zh" else "Row Index Range")
+                if c == "__ROW_SEQ__"
+                else str(c)
+            ),
+            key=f"{prefix_key}_time_col",
+        )
+
+        n_seg = st.number_input(
+            "划分时间/区间段数" if lang == "zh" else "Number of Time Ranges",
+            min_value=1,
+            max_value=20,
+            value=min(
+                3, max(1, len(source_items) if len(source_items) > 1 else 2)
+            ),
+            step=1,
+            key=f"{prefix_key}_time_seg_cnt",
+        )
+
+        with st.expander(
+            "配置各时间范围批次" if lang == "zh" else "Configure Time Ranges",
+            expanded=False,
+        ):
+          if time_col != "__ROW_SEQ__" and time_col in df_sample.columns:
+            dt_series = pd.to_datetime(
+                df_sample[time_col], errors="coerce"
+            ).dropna()
+            min_t_str = (
+                dt_series.min().strftime("%Y-%m-%d %H:%M:%S")
+                if not dt_series.empty
+                else "2026-01-01 00:00:00"
+            )
+            max_t_str = (
+                dt_series.max().strftime("%Y-%m-%d %H:%M:%S")
+                if not dt_series.empty
+                else "2026-12-31 23:59:59"
+            )
+            for seg_i in range(int(n_seg)):
+              st.markdown(f"**时段 {seg_i + 1}**")
+              b_lbl_in = st.text_input(
+                  "批次名称" if lang == "zh" else "Batch Name",
+                  value=f"T_Batch_{seg_i + 1}",
+                  key=f"{prefix_key}_t_name_{seg_i}",
+              )
+              tc1, tc2 = st.columns(2)
+              t_s_in = tc1.text_input(
+                  "开始时间" if lang == "zh" else "Start",
+                  value=min_t_str if seg_i == 0 else "",
+                  key=f"{prefix_key}_t_start_{seg_i}",
+              )
+              t_e_in = tc2.text_input(
+                  "结束时间" if lang == "zh" else "End",
+                  value=max_t_str if seg_i == int(n_seg) - 1 else "",
+                  key=f"{prefix_key}_t_end_{seg_i}",
+              )
+              time_ranges_cfg.append({
+                  "name": b_lbl_in,
+                  "start": t_s_in.strip() or None,
+                  "end": t_e_in.strip() or None,
+              })
+          else:
+            total_r = max(1, len(df_sample))
+            step_r = max(1, total_r // int(n_seg))
+            for seg_i in range(int(n_seg)):
+              st.markdown(f"**区间 {seg_i + 1}**")
+              b_lbl_in = st.text_input(
+                  "批次名称" if lang == "zh" else "Batch Name",
+                  value=f"Range_Batch_{seg_i + 1}",
+                  key=f"{prefix_key}_r_name_{seg_i}",
+              )
+              rc1, rc2 = st.columns(2)
+              def_s = seg_i * step_r + 1
+              def_e = (
+                  total_r
+                  if seg_i == int(n_seg) - 1
+                  else min(total_r, (seg_i + 1) * step_r)
+              )
+              s_row = rc1.number_input(
+                  "起始行" if lang == "zh" else "Start Row",
+                  min_value=1,
+                  max_value=max(1, total_r),
+                  value=int(def_s),
+                  key=f"{prefix_key}_r_start_{seg_i}",
+              )
+              e_row = rc2.number_input(
+                  "结束行" if lang == "zh" else "End Row",
+                  min_value=1,
+                  max_value=max(1, total_r),
+                  value=int(def_e),
+                  key=f"{prefix_key}_r_end_{seg_i}",
+              )
+              time_ranges_cfg.append({
+                  "name": b_lbl_in,
+                  "start_row": int(s_row),
+                  "end_row": int(e_row),
+              })
+
+    color_by_batch = st.checkbox(
+        "按批次区分颜色查看" if lang == "zh" else "Color-Code by Batch",
+        value=False,
+        key=f"{prefix_key}_color_by_batch",
+    )
+    show_batch_markers = st.checkbox(
+        "标注批次分界与名称"
+        if lang == "zh"
+        else "Show Batch Dividers & Labels",
+        value=False,
+        key=f"{prefix_key}_show_batch_markers",
+    )
 
   return {
       "mode_choice": mode_choice,
@@ -850,21 +847,29 @@ def _overlay_batch_colors_and_labels(
   if show_markers:
     ax.set_ylim(y_lo, y_hi + 0.075 * y_span)
 
-  leg_handles = [
-      Line2D(
-          [0],
-          [0],
-          marker="o" if plot_kind != "mean" else "-",
-          color=batch_color_map[b_name] if plot_kind == "mean" else "none",
-          markerfacecolor=batch_color_map[b_name],
-          markeredgecolor=batch_color_map[b_name],
-          markersize=6.5,
-          lw=2.0,
-          label=f"批次: {b_name}",
+  leg_handles = []
+  leg_labels = []
+  for b_name in ordered_batches:
+    col_b = batch_color_map[b_name]
+    lbl_txt = f"批次: {b_name}"
+    if plot_kind == "mean":
+      leg_handles.append(
+          Line2D([0], [0], marker=None, color=col_b, lw=2.2, label=lbl_txt)
       )
-      for b_name in ordered_batches
-  ]
-  leg_labels = [f"批次: {b_name}" for b_name in ordered_batches]
+    else:
+      leg_handles.append(
+          Line2D(
+              [0],
+              [0],
+              marker="o",
+              color="none",
+              markerfacecolor=col_b,
+              markeredgecolor=col_b,
+              markersize=6.5,
+              label=lbl_txt,
+          )
+      )
+    leg_labels.append(lbl_txt)
   return leg_handles, leg_labels
 
 
@@ -911,7 +916,9 @@ I18N = {
         "up_v1": "上传 Excel/CSV 文件（支持多文件纵向堆叠）",
         "up_v2": "上传至少 2 个 Excel/CSV 批次文件",
         "hint_v1": "请在左侧边栏上传 Excel 或 CSV 数据文件以开始分析。",
-        "hint_v2_empty": "请在左侧边栏上传至少 2 个数据文件进行多批次对比。",
+        "hint_v2_empty": (
+            "请在左侧边栏上传至少 2 个数据文件进行多批次对比。"
+        ),
         "hint_v2_one": (
             "当前仅上传了 1 个文件，请再上传至少 1 个文件以进行多批次对比。"
         ),
@@ -2336,7 +2343,7 @@ def cached_time_series_png(
     ymax_val,
     show_outer_border,
     color_by_batch=False,
-    show_batch_markers=True,
+    show_batch_markers=False,
 ):
   fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=170)
   df_c = b["df_clean"]
@@ -2452,7 +2459,7 @@ def cached_scatter_series_png(
     point_size,
     show_outer_border,
     color_by_batch=False,
-    show_batch_markers=True,
+    show_batch_markers=False,
 ):
   fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=170)
   df_c = b["df_clean"]
@@ -2574,7 +2581,7 @@ def cached_row_mean_png(
     show_outer_border,
     lang="zh",
     color_by_batch=False,
-    show_batch_markers=True,
+    show_batch_markers=False,
 ):
   fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=170)
   fig.patch.set_facecolor("white")
@@ -2763,7 +2770,7 @@ def cached_v2_grouped_histogram_png(
     xmin_val=None,
     xmax_val=None,
     lang="zh",
-    color_by_batch=True,
+    color_by_batch=False,
 ):
   active_labels = [lbl for lbl in batch_labels_all if lbl in p_batch_dict]
   first_b = p_batch_dict[active_labels[0]]
@@ -2909,7 +2916,7 @@ def cached_v2_multi_batch_comparison_png(
     title_str,
     show_outer_border,
     lang="zh",
-    color_by_batch=True,
+    color_by_batch=False,
 ):
   active_labels = [lbl for lbl in batch_labels_all if lbl in p_batch_dict]
   first_b = p_batch_dict[active_labels[0]]
@@ -3101,7 +3108,7 @@ def cached_v2_multi_batch_mean_trend_png(
     title_str,
     show_outer_border,
     lang="zh",
-    color_by_batch=True,
+    color_by_batch=False,
 ):
   active_labels = [lbl for lbl in batch_labels_all if lbl in p_batch_dict]
   first_b = p_batch_dict[active_labels[0]]
@@ -3382,7 +3389,11 @@ def run_v1_app():
     st.error("No valid data found in selected sheet.")
     st.stop()
 
-  df_temp_all = pd.concat(stacked_parts, ignore_index=True).dropna(how="all").reset_index(drop=True)
+  df_temp_all = (
+      pd.concat(stacked_parts, ignore_index=True)
+      .dropna(how="all")
+      .reset_index(drop=True)
+  )
   files_sig = "||".join(
       f"{it['name']}:{len(it['sheets'])}" for it in file_sheets_list
   )
@@ -3406,17 +3417,20 @@ def run_v1_app():
       default_fallback_label=os.path.splitext(file_sheets_list[0]["name"])[0],
   )
 
-  # 按批次拆分并提取检测时间排序 + 手动调整顺序与时间
   batch_slice_items = []
   seen_b_labels = []
   for b_val in assigned_temp["_Batch_ID_"].astype(str):
     if b_val not in seen_b_labels:
       seen_b_labels.append(b_val)
   for b_lbl in seen_b_labels:
-    sub_b_df = assigned_temp[assigned_temp["_Batch_ID_"].astype(str) == b_lbl].copy().reset_index(drop=True)
+    sub_b_df = (
+        assigned_temp[assigned_temp["_Batch_ID_"].astype(str) == b_lbl]
+        .copy()
+        .reset_index(drop=True)
+    )
     batch_slice_items.append({"label": b_lbl, "df": sub_b_df})
 
-  ordered_slices, batch_time_meta_v1 = _sort_and_adjust_batches(
+  ordered_slices, _ = _sort_and_adjust_batches(
       batch_items=batch_slice_items,
       prefix_key=f"v1_bsort_{dataset_key}",
       lang=lang,
@@ -3434,7 +3448,11 @@ def run_v1_app():
   )
 
   stacked_banner = None
-  if len(stacked_parts) > 1 or len(final_batch_order) > 1 or batch_cfg_v1["mode_choice"] == "manual":
+  if (
+      len(stacked_parts) > 1
+      or len(final_batch_order) > 1
+      or batch_cfg_v1["mode_choice"] == "manual"
+  ):
     b_summary_str = " → ".join(final_batch_order[:12]) + (
         f" 等共 {len(final_batch_order)} 个批次"
         if len(final_batch_order) > 12
@@ -4774,7 +4792,6 @@ def run_v2_app():
     )
     st.stop()
 
-  # V2.0 按检测时间默认排序 + 支持手动调整时间与顺序
   v2_sort_inputs = [
       {"label": b["label"], "df": b["df_raw"]} for b in batch_entries
   ]
