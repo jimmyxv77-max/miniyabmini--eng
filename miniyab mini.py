@@ -7,6 +7,7 @@ import zipfile
 import matplotlib
 
 matplotlib.use("Agg")
+from matplotlib import font_manager
 from matplotlib.font_manager import FontProperties
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
@@ -24,24 +25,70 @@ st.set_page_config(
 
 # ==================== 字体与配色配置 ====================
 def _resolve_cjk_font():
-  candidates = [
+  base_dir = os.path.dirname(os.path.abspath(__file__))
+  bundled_candidates = [
+      os.path.join(base_dir, "NotoSansCJKsc-Regular.otf"),
+      os.path.join(base_dir, "NotoSansCJK-Regular.ttc"),
+      os.path.join(base_dir, "fonts", "NotoSansCJKsc-Regular.otf"),
+      os.path.join(base_dir, "fonts", "NotoSansCJK-Regular.ttc"),
+      os.path.join(base_dir, "fonts", "wqy-microhei.ttc"),
+      os.path.join(base_dir, "fonts", "simhei.ttf"),
+      os.path.join(base_dir, "fonts", "msyh.ttc"),
+  ]
+  system_candidates = [
       "C:/Windows/Fonts/msyh.ttc",
       "C:/Windows/Fonts/simhei.ttf",
       "C:/Windows/Fonts/simsun.ttc",
       "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+      "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+      "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
       "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+      "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+      "/usr/share/fonts/truetype/arphic/uming.ttc",
       "/System/Library/Fonts/PingFang.ttc",
   ]
+  candidates = bundled_candidates + system_candidates
+
+  # 补充扫描常见字体目录下的中文字体文件
+  scan_dirs = [
+      os.path.join(base_dir, "fonts"),
+      "/usr/share/fonts",
+      "/usr/local/share/fonts",
+  ]
+  for sdir in scan_dirs:
+    if os.path.isdir(sdir):
+      for root, _, files in os.walk(sdir):
+        for fn in sorted(files):
+          low = fn.lower()
+          if low.endswith((".ttf", ".ttc", ".otf")) and any(
+              k in low for k in ("cjk", "noto", "wqy", "msyh", "simhei", "simsun", "pingfang", "sc")
+          ):
+            p = os.path.join(root, fn)
+            if p not in candidates:
+              candidates.append(p)
+
   for path in candidates:
     if os.path.exists(path):
-      plt.rcParams["font.sans-serif"] = [
-          "Microsoft YaHei",
-          "SimHei",
-          "Noto Sans CJK SC",
-          "DejaVu Sans",
-      ]
-      plt.rcParams["axes.unicode_minus"] = False
-      return FontProperties(fname=path)
+      try:
+        font_manager.fontManager.addfont(path)
+        prop = FontProperties(fname=path)
+        fam_name = prop.get_name()
+        existing = [
+            f for f in plt.rcParams.get("font.sans-serif", []) if f != fam_name
+        ]
+        plt.rcParams["font.sans-serif"] = [
+            fam_name,
+            "Microsoft YaHei",
+            "SimHei",
+            "Noto Sans CJK SC",
+            "WenQuanYi Micro Hei",
+            "DejaVu Sans",
+        ] + existing
+        plt.rcParams["axes.unicode_minus"] = False
+        return prop
+      except Exception:
+        continue
+
   plt.rcParams["font.sans-serif"] = ["DejaVu Sans"]
   plt.rcParams["axes.unicode_minus"] = False
   return FontProperties()
@@ -5606,44 +5653,46 @@ def run_v2_app():
 
             with sc_right:
               st.markdown(
-                  f"**{'通道分布箱线图 (Box Plot)' if lang == 'zh' else 'Channel Box Plot'}**"
+                  f"**{'多通道箱线图 (Box Plot)' if lang == 'zh' else 'Channel Box Plot'}**"
               )
-              bo1, bo2, bo3 = st.columns([1.0, 1.0, 1.0])
-              show_out_b = bo1.checkbox(
-                  "Outliers" if lang == "en" else "异常点",
-                  value=False,
-                  key=f"v2_bout_{dataset_key}_{p_name}_{chosen_b_lbl}",
-              )
-              show_med_b = bo2.checkbox(
-                  "Median" if lang == "en" else "中位数",
+              bo1, bo2, bo3, bo4 = st.columns([1.0, 1.0, 1.1, 0.9])
+              b_med = bo1.checkbox(
+                  "Median",
                   value=False,
                   key=f"v2_bmed_{dataset_key}_{p_name}_{chosen_b_lbl}",
               )
-              show_mean_b = bo3.checkbox(
-                  "Mean" if lang == "en" else "均值",
+              b_mean = bo2.checkbox(
+                  "Mean",
                   value=False,
                   key=f"v2_bmean_{dataset_key}_{p_name}_{chosen_b_lbl}",
               )
-              st.markdown(
-                  "<div style='height:38px;'></div>", unsafe_allow_html=True
+              b_out = bo3.checkbox(
+                  "Outliers",
+                  value=False,
+                  key=f"v2_bout_{dataset_key}_{p_name}_{chosen_b_lbl}",
               )
-
+              b_dec = bo4.selectbox(
+                  "Dec",
+                  options=[2, 3, 4],
+                  index=1,
+                  key=f"v2_bdec_{dataset_key}_{p_name}_{chosen_b_lbl}",
+              )
               png_b_box = cached_box_png(
                   b_cur_fp,
                   b_cur,
                   f"{t_box_prefix} [{chosen_b_lbl}]",
                   9.6,
                   6.8,
-                  show_out_b,
-                  show_med_b,
-                  show_mean_b,
-                  4,
+                  b_out,
+                  b_med,
+                  b_mean,
+                  b_dec,
                   show_outer_border,
               )
               st.image(png_b_box, use_container_width=True)
               render_chart_action_bar(
                   png_b_box,
-                  f"{safe_p}_{safe_b}_Box.png",
+                  f"{safe_p}_{safe_b}_BoxPlot.png",
                   f"v2_bbox_{dataset_key}_{p_name}_{chosen_b_lbl}",
               )
 
@@ -5655,52 +5704,51 @@ def run_v2_app():
         )
         if load_v2_data:
           excel_buf = io.BytesIO()
-          used_sh_names = set()
           with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
+            pd.DataFrame(cmp_rows).to_excel(
+                writer, sheet_name="Comparison_Summary", index=False
+            )
             for b_lbl in available_b_labels:
-              base_sh = re.sub(r'[\\/*?:\[\]]', "_", b_lbl)[:28] or "Batch"
-              sh_name = base_sh
-              cnt_sh = 1
-              while sh_name in used_sh_names:
-                suffix = f"_{cnt_sh}"
-                sh_name = f"{base_sh[:31 - len(suffix)]}{suffix}"
-                cnt_sh += 1
-              used_sh_names.add(sh_name)
               df_exp = p_batch_map[b_lbl]["df_clean"].drop(
                   columns=["_Row_Mean_"], errors="ignore"
               )
-              df_exp.to_excel(writer, sheet_name=sh_name, index=False)
+              sh_n = re.sub(r'[\\/*?:\[\]]', "_", b_lbl)[:31]
+              df_exp.to_excel(writer, sheet_name=sh_n, index=False)
           excel_buf.seek(0)
           st.download_button(
               t("dl_btn"),
               data=excel_buf,
-              file_name=f"{safe_p}_Valid_Batches.xlsx",
+              file_name=f"{safe_p}_MultiBatch_Comparison.xlsx",
               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
               key=f"v2_dl_xlsx_{dataset_key}_{p_name}",
           )
-          for b_lbl in available_b_labels:
-            df_disp = p_batch_map[b_lbl]["df_clean"].drop(
-                columns=["_Row_Mean_"], errors="ignore"
-            )
-            st.caption(f"**{b_lbl}** (N={len(df_disp)})")
-            st.dataframe(df_disp, width="stretch")
+          b_sub_tabs = st.tabs(available_b_labels)
+          for bt_ui, b_lbl in zip(b_sub_tabs, available_b_labels):
+            with bt_ui:
+              st.dataframe(
+                  p_batch_map[b_lbl]["df_clean"].drop(
+                      columns=["_Row_Mean_"], errors="ignore"
+                  ),
+                  width="stretch",
+              )
         else:
-          batch_counts_str = "，".join(
-              f"{b_lbl} ({len(p_batch_map[b_lbl]['df_clean'])} 行)"
-              for b_lbl in available_b_labels
+          total_valid_all = sum(
+              len(p_batch_map[bl]["df_clean"]) for bl in available_b_labels
           )
           st.info(
-              f"当前已跳过多批次表格渲染与 Excel 打包（{batch_counts_str}）。勾选上方复选框即可查看明细或导出 `.xlsx`。"
+              f"当前已跳过多批次表格渲染与 Excel 打包（共 **{len(available_b_labels)}** 个批次、合计 **{total_valid_all}** 行有效数据）。勾选上方复选框即可查看或导出。"
               if lang == "zh"
               else (
-                  f"Multi-batch detail rendering & Excel export skipped ({batch_counts_str}). Check the box above to view or export `.xlsx`."
+                  f"Multi-batch table rendering & Excel export skipped (**{len(available_b_labels)}** batches, **{total_valid_all}** valid rows). Check above to view or export."
               )
           )
 
 
-# ==================== 路由分发 ====================
+# ==================== 主程序路由 ====================
 mode = st.session_state.get("app_mode", "home")
-if mode == "v1":
+if mode == "home":
+  render_landing_page()
+elif mode == "v1":
   run_v1_app()
 elif mode == "v2":
   run_v2_app()
