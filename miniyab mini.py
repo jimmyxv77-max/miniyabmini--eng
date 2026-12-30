@@ -12,6 +12,7 @@ from matplotlib.font_manager import FontProperties
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 import matplotlib.pyplot as plt
+from matplotlib.transforms import blended_transform_factory
 import numpy as np
 import pandas as pd
 from scipy import stats
@@ -22,6 +23,9 @@ st.set_page_config(
     layout="wide",
 )
 
+DPI_STD = 170
+DPI_HD = 300
+
 
 # ==================== 字体与配色配置 ====================
 def _resolve_cjk_font():
@@ -29,6 +33,7 @@ def _resolve_cjk_font():
   bundled_candidates = [
       os.path.join(base_dir, "NotoSansCJKsc-Regular.otf"),
       os.path.join(base_dir, "NotoSansCJK-Regular.ttc"),
+      os.path.join(base_dir, "fonts", "NotoSansSC-Regular.ttf"),
       os.path.join(base_dir, "fonts", "NotoSansCJKsc-Regular.otf"),
       os.path.join(base_dir, "fonts", "NotoSansCJK-Regular.ttc"),
       os.path.join(base_dir, "fonts", "wqy-microhei.ttc"),
@@ -49,7 +54,6 @@ def _resolve_cjk_font():
   ]
   candidates = bundled_candidates + system_candidates
 
-  # 补充扫描常见字体目录下的中文字体文件
   scan_dirs = [
       os.path.join(base_dir, "fonts"),
       "/usr/share/fonts",
@@ -61,7 +65,17 @@ def _resolve_cjk_font():
         for fn in sorted(files):
           low = fn.lower()
           if low.endswith((".ttf", ".ttc", ".otf")) and any(
-              k in low for k in ("cjk", "noto", "wqy", "msyh", "simhei", "simsun", "pingfang", "sc")
+              k in low
+              for k in (
+                  "cjk",
+                  "noto",
+                  "wqy",
+                  "msyh",
+                  "simhei",
+                  "simsun",
+                  "pingfang",
+                  "sc",
+              )
           ):
             p = os.path.join(root, fn)
             if p not in candidates:
@@ -160,6 +174,14 @@ def _get_distinct_palette(n):
   return out
 
 
+def _get_batch_palette(n):
+  if n <= 0:
+    return []
+  if n <= len(BATCH_COLORS):
+    return BATCH_COLORS[:n]
+  return _get_distinct_palette(n)
+
+
 # ==================== 批次识别、检测时间提取与排序调序 ====================
 _BATCH_ROLL_PATTERNS = [
     re.compile(
@@ -183,11 +205,68 @@ _TIME_COL_KEYWORDS = (
 )
 
 
+def shorten_batch_label(label):
+  text = str(label).strip()
+  text = re.sub(r"^批次\s*[:：]\s*", "", text)
+  text = re.sub(r"\s*\(shift@\d{2}h\)$", "", text, flags=re.IGNORECASE)
+  text = re.sub(r"^\d{4}-(\d{2}-\d{2}\s+\d{2}:\d{2}).*$", r"\1", text)
+  return text.strip()
+
+
+def format_stacked_batch_label(label, shorten=True, strip_date_prefix=False):
+  """将批次标签精简为短刻度；开启日期分组条时去掉重复日期前缀。"""
+  raw = shorten_batch_label(label) if shorten else str(label).strip()
+  m = re.match(
+      r"^(\d{2}-\d{2})\s+(\d{2}):(\d{2})(?:\s*\+\s*(\d+)\s*[hH])?$", raw
+  )
+  if m:
+    date_part, hh_str, mm_str, step_h = m.groups()
+    hour_short = str(int(hh_str)) if mm_str == "00" else f"{int(hh_str)}:{mm_str}"
+    time_short = f"{hour_short}+{step_h}h" if step_h else hour_short
+    if strip_date_prefix:
+      return time_short
+    return f"{date_part}\n{time_short}"
+
+  m2 = re.match(r"^(.+?)\s+(\+\s*\d+\s*[hH])$", raw)
+  if m2:
+    base_p = m2.group(1).strip()
+    step_p = re.sub(r"\s+", "", m2.group(2))
+    if strip_date_prefix:
+      base_p = re.sub(r"^\d{4}-\d{2}-\d{2}\s*", "", base_p)
+      base_p = re.sub(r"^\d{2}-\d{2}\s*", "", base_p)
+      m_h = re.match(r"^(\d{2}):(\d{2})$", base_p)
+      if m_h:
+        base_p = (
+            str(int(m_h.group(1)))
+            if m_h.group(2) == "00"
+            else f"{int(m_h.group(1))}:{m_h.group(2)}"
+        )
+    return f"{base_p}{step_p}"
+
+  if strip_date_prefix:
+    raw = re.sub(r"^\d{4}-\d{2}-\d{2}\s*", "", raw)
+    raw = re.sub(r"^\d{2}-\d{2}\s*", "", raw)
+  return raw
+
+
+def _extract_date_group_key(batch_label):
+  """提取父级日期/星期分组键。"""
+  s = str(batch_label).strip()
+  m_full = re.search(r"(\d{4}-\d{2}-\d{2})", s)
+  if m_full:
+    d_str = m_full.group(1)
+    ts = pd.to_datetime(d_str, errors="coerce")
+    if pd.notna(ts):
+      return d_str, f"{ts.strftime('%a')} {d_str[5:]}"
+    return d_str, d_str[5:]
+  m_short = re.search(r"(?<!\d)(\d{2}-\d{2})(?!\d)", s)
+  if m_short:
+    md = m_short.group(1)
+    return md, md
+  return None, None
+
+
 def extract_batch_from_filename(filename):
-  """
-    从文件名中识别“批次+卷号”逻辑。
-    返回: (batch_id, roll_or_tag, is_confident)
-    """
   stem = os.path.splitext(str(filename))[0].strip()
   if not stem:
     return "未知批次", "", False
@@ -216,7 +295,6 @@ def extract_batch_from_filename(filename):
 
 
 def _natural_batch_sort_key(batch_label):
-  """按字母前缀 + 数字批次号 + 子卷号进行自然排序（如 J0003 < J0005 < J0006-1 < J0006-2）。"""
   s = str(batch_label).strip().upper()
   m = re.match(r"^([A-Z]+)(\d+)(?:[-_](\d+))?$", s)
   if m:
@@ -227,7 +305,6 @@ def _natural_batch_sort_key(batch_label):
 
 
 def _find_time_columns(df):
-  """查找列名包含“时间”、“Time”等关键词的列。"""
   matched_cols = []
   for col in df.columns:
     col_str = str(col).strip().lower()
@@ -237,9 +314,6 @@ def _find_time_columns(df):
 
 
 def _detect_datetime_column(df, preferred_col=None):
-  """
-    优先从包含“时间”、“Time”（如扫描时间、检测时间）的列中识别日期时间列。
-    """
   candidates = []
   if preferred_col and preferred_col in df.columns:
     candidates.append(preferred_col)
@@ -269,10 +343,6 @@ def _detect_datetime_column(df, preferred_col=None):
 
 
 def _extract_batch_time_summary(df_sub, preferred_col=None):
-  """
-    从批次数据中识别检测时间列，返回：
-    (time_col_name, min_dt, max_dt, mean_dt)
-    """
   det_col, parsed = _detect_datetime_column(df_sub, preferred_col=preferred_col)
   if det_col is None or parsed is None:
     return None, None, None, None
@@ -287,18 +357,41 @@ def _extract_batch_time_summary(df_sub, preferred_col=None):
   )
 
 
+def _assign_bucket_labels(
+    dt_series, bucket_mode, shift_start_hour=7, fallback_label="未匹配时间"
+):
+  s_dt = pd.to_datetime(dt_series, errors="coerce")
+  out = pd.Series([fallback_label] * len(s_dt), index=s_dt.index, dtype=object)
+  valid = s_dt.notna()
+  if not valid.any():
+    return out
+
+  v_dt = s_dt[valid]
+  if bucket_mode == "hour":
+    labels = v_dt.dt.strftime("%Y-%m-%d %H:00")
+  elif bucket_mode in ("2h", "4h", "6h", "12h"):
+    step_h = int(bucket_mode[:-1])
+    floored = v_dt.dt.floor(f"{step_h}h")
+    labels = floored.dt.strftime("%Y-%m-%d %H:00") + f"+{step_h}h"
+  elif bucket_mode == "day_shift":
+    shifted = v_dt - pd.Timedelta(hours=int(shift_start_hour))
+    labels = (
+        shifted.dt.strftime("%Y-%m-%d")
+        + f" (shift@{int(shift_start_hour):02d}h)"
+    )
+  else:
+    labels = v_dt.dt.strftime("%Y-%m-%d")
+
+  out.loc[valid] = labels.to_numpy(dtype=object)
+  return out
+
+
 def _sort_and_adjust_batches(
     batch_items,
     prefix_key,
     lang="zh",
     time_anchor="min",
 ):
-  """
-    batch_items: list of dict, 每个包含:
-      - "label": str (批次名)
-      - "df": DataFrame (该批次对应的数据切片)
-    返回: (ordered_batch_items, batch_time_meta_dict)
-    """
   all_time_cols = []
   for it in batch_items:
     for tc in _find_time_columns(it["df"]):
@@ -392,40 +485,55 @@ def _render_time_and_order_controls(
   )
 
   effective_dt_map = {}
-  for lbl in default_order_labels:
-    info = raw_meta[lbl]
-    t_min_s = (
-        info["t_min"].strftime("%Y-%m-%d %H:%M:%S")
-        if info["t_min"] is not None and pd.notna(info["t_min"])
-        else ("无时间列" if lang == "zh" else "No Time Col")
-    )
-    t_max_s = (
-        info["t_max"].strftime("%Y-%m-%d %H:%M:%S")
-        if info["t_max"] is not None and pd.notna(info["t_max"])
-        else ""
-    )
-    time_range_hint = (
-        f"{t_min_s} ~ {t_max_s}" if t_max_s and t_max_s != t_min_s else t_min_s
+  show_offsets = len(default_order_labels) <= 30
+  if not show_offsets:
+    st.caption(
+        f"当前共 {len(default_order_labels)} 个时间桶，已折叠逐桶偏移输入以保持侧边栏流畅（仍按检测时间自动升序）。"
+        if lang == "zh"
+        else f"{len(default_order_labels)} buckets active; per-bucket offset inputs hidden for speed."
     )
 
-    c_lbl, c_off = st.columns([1.45, 1.0])
-    c_lbl.markdown(
-        f"**{lbl}**  \n<span style='font-size:11.5px;opacity:0.8;'>{time_range_hint}</span>",
-        unsafe_allow_html=True,
-    )
-    offset_min = c_off.number_input(
-        "时间偏移(分)" if lang == "zh" else "Offset (min)",
-        min_value=-10080.0,
-        max_value=10080.0,
-        value=0.0,
-        step=5.0,
-        key=f"{prefix_key}_toff_{lbl}",
-    )
+  for lbl in default_order_labels:
+    info = raw_meta[lbl]
     base_dt = info["base_dt"]
-    if base_dt is not None and pd.notna(base_dt):
-      effective_dt_map[lbl] = base_dt + pd.Timedelta(minutes=float(offset_min))
+    if show_offsets:
+      t_min_s = (
+          info["t_min"].strftime("%Y-%m-%d %H:%M:%S")
+          if info["t_min"] is not None and pd.notna(info["t_min"])
+          else ("无时间列" if lang == "zh" else "No Time Col")
+      )
+      t_max_s = (
+          info["t_max"].strftime("%Y-%m-%d %H:%M:%S")
+          if info["t_max"] is not None and pd.notna(info["t_max"])
+          else ""
+      )
+      time_range_hint = (
+          f"{t_min_s} ~ {t_max_s}"
+          if t_max_s and t_max_s != t_min_s
+          else t_min_s
+      )
+      c_lbl, c_off = st.columns([1.45, 1.0])
+      c_lbl.markdown(
+          f"**{lbl}**  \n<span style='font-size:11.5px;opacity:0.8;'>{time_range_hint}</span>",
+          unsafe_allow_html=True,
+      )
+      offset_min = c_off.number_input(
+          "时间偏移(分)" if lang == "zh" else "Offset (min)",
+          min_value=-10080.0,
+          max_value=10080.0,
+          value=0.0,
+          step=5.0,
+          key=f"{prefix_key}_toff_{lbl}",
+      )
+      effective_dt_map[lbl] = (
+          base_dt + pd.Timedelta(minutes=float(offset_min))
+          if (base_dt is not None and pd.notna(base_dt))
+          else None
+      )
     else:
-      effective_dt_map[lbl] = None
+      effective_dt_map[lbl] = (
+          base_dt if (base_dt is not None and pd.notna(base_dt)) else None
+      )
 
   order_key = f"{prefix_key}_custom_order"
   if order_key not in st.session_state or set(
@@ -450,39 +558,40 @@ def _render_time_and_order_controls(
     st.rerun()
 
   cur_order = list(st.session_state[order_key])
-  for idx_o, b_lbl in enumerate(cur_order):
-    r1, r2, r3 = st.columns([2.2, 0.65, 0.65])
-    eff_str = (
-        effective_dt_map[b_lbl].strftime("%m-%d %H:%M")
-        if effective_dt_map.get(b_lbl) is not None
-        and pd.notna(effective_dt_map[b_lbl])
-        else ("顺位兜底" if lang == "zh" else "Order Fallback")
-    )
-    r1.markdown(f"{idx_o + 1}. **{b_lbl}** `({eff_str})`")
-    if r2.button(
-        "↑",
-        key=f"{prefix_key}_up_{b_lbl}_{idx_o}",
-        disabled=(idx_o == 0),
-        use_container_width=True,
-    ):
-      cur_order[idx_o - 1], cur_order[idx_o] = (
-          cur_order[idx_o],
-          cur_order[idx_o - 1],
+  if len(cur_order) <= 30:
+    for idx_o, b_lbl in enumerate(cur_order):
+      r1, r2, r3 = st.columns([2.2, 0.65, 0.65])
+      eff_str = (
+          effective_dt_map[b_lbl].strftime("%m-%d %H:%M")
+          if effective_dt_map.get(b_lbl) is not None
+          and pd.notna(effective_dt_map[b_lbl])
+          else ("顺位兜底" if lang == "zh" else "Order Fallback")
       )
-      st.session_state[order_key] = cur_order
-      st.rerun()
-    if r3.button(
-        "↓",
-        key=f"{prefix_key}_dn_{b_lbl}_{idx_o}",
-        disabled=(idx_o == len(cur_order) - 1),
-        use_container_width=True,
-    ):
-      cur_order[idx_o + 1], cur_order[idx_o] = (
-          cur_order[idx_o],
-          cur_order[idx_o + 1],
-      )
-      st.session_state[order_key] = cur_order
-      st.rerun()
+      r1.markdown(f"{idx_o + 1}. **{b_lbl}** `({eff_str})`")
+      if r2.button(
+          "↑",
+          key=f"{prefix_key}_up_{b_lbl}_{idx_o}",
+          disabled=(idx_o == 0),
+          use_container_width=True,
+      ):
+        cur_order[idx_o - 1], cur_order[idx_o] = (
+            cur_order[idx_o],
+            cur_order[idx_o - 1],
+        )
+        st.session_state[order_key] = cur_order
+        st.rerun()
+      if r3.button(
+          "↓",
+          key=f"{prefix_key}_dn_{b_lbl}_{idx_o}",
+          disabled=(idx_o == len(cur_order) - 1),
+          use_container_width=True,
+      ):
+        cur_order[idx_o + 1], cur_order[idx_o] = (
+            cur_order[idx_o],
+            cur_order[idx_o + 1],
+        )
+        st.session_state[order_key] = cur_order
+        st.rerun()
 
   final_order = list(st.session_state[order_key])
   item_by_label = {str(it["label"]): it for it in batch_items}
@@ -503,6 +612,9 @@ def _assign_batches_to_df(
     time_col=None,
     time_ranges_cfg=None,
     default_fallback_label="Batch_1",
+    bucket_mode="day_shift",
+    shift_start_hour=7,
+    bucket_row_step=2000,
 ):
   out_df = df_target.copy()
   n_rows = len(out_df)
@@ -519,9 +631,11 @@ def _assign_batches_to_df(
       )
       out_df["_Batch_ID_"] = batch_series.astype(str)
     elif "Source_Batch" in out_df.columns:
-      out_df["_Batch_ID_"] = out_df["Source_Batch"].map(
-          lambda s: extract_batch_from_filename(str(s).split(" [")[0])[0]
-      ).astype(str)
+      out_df["_Batch_ID_"] = (
+          out_df["Source_Batch"]
+          .map(lambda s: extract_batch_from_filename(str(s).split(" [")[0])[0])
+          .astype(str)
+      )
     else:
       out_df["_Batch_ID_"] = default_fallback_label
     return out_df
@@ -539,6 +653,27 @@ def _assign_batches_to_df(
       out_df["_Batch_ID_"] = str(
           file_custom_names.get(default_fallback_label, default_fallback_label)
       )
+    return out_df
+
+  if manual_logic_choice == "by_time_bucket":
+    if time_col and time_col != "__ROW_SEQ__" and time_col in out_df.columns:
+      out_df["_Batch_ID_"] = _assign_bucket_labels(
+          out_df[time_col],
+          bucket_mode=bucket_mode,
+          shift_start_hour=shift_start_hour,
+          fallback_label="未匹配时间",
+      )
+    else:
+      n_bucket = max(1, int(bucket_row_step or 2000))
+      seq_arr = (
+          out_df["Row_Index"].to_numpy(dtype=int)
+          if "Row_Index" in out_df.columns
+          else np.arange(1, n_rows + 1)
+      )
+      b_idx = (seq_arr - 1) // n_bucket
+      out_df["_Batch_ID_"] = [
+          f"Seg_{i * n_bucket + 1}-{(i + 1) * n_bucket}" for i in b_idx
+      ]
     return out_df
 
   ranges_cfg = time_ranges_cfg or []
@@ -607,7 +742,7 @@ def _render_batch_identification_controls(
               else "Auto by Filename (Batch+Roll)"
           ),
           "manual": (
-              "手动区分批次（文件 / 时间范围）"
+              "手动区分批次（文件 / 时间粒度 / 时间段）"
               if lang == "zh"
               else "Manual Batch Grouping"
           ),
@@ -643,18 +778,29 @@ def _render_batch_identification_controls(
     file_custom_names = {}
     time_col = "__ROW_SEQ__"
     time_ranges_cfg = []
+    bucket_mode = "day_shift"
+    shift_start_hour = 7
+    bucket_row_step = 2000
 
     if mode_choice == "manual":
       manual_logic = st.radio(
           "手动批次划分逻辑" if lang == "zh" else "Manual Grouping Logic",
-          options=["by_file", "by_time_range"],
-          format_func=lambda x: (
-              ("按不同文件区分批次" if lang == "zh" else "One Batch per File")
-              if x == "by_file"
-              else (
-                  "按时间范围区分批次" if lang == "zh" else "Group by Time Range"
-              )
-          ),
+          options=["by_file", "by_time_bucket", "by_time_range"],
+          format_func=lambda x: {
+              "by_file": (
+                  "按不同文件区分批次" if lang == "zh" else "One Batch per File"
+              ),
+              "by_time_bucket": (
+                  "按时间粒度自动分桶（每小时/每天）"
+                  if lang == "zh"
+                  else "Fuzzy Time Buckets (Hourly/Daily)"
+              ),
+              "by_time_range": (
+                  "按精确时间范围区分批次"
+                  if lang == "zh"
+                  else "Exact Time Range"
+              ),
+          }[x],
           key=f"{prefix_key}_manual_logic",
       )
 
@@ -672,15 +818,72 @@ def _render_batch_identification_controls(
             file_custom_names[it["id"]] = c_name.strip() or it["display"]
             file_custom_names[it["display"]] = c_name.strip() or it["display"]
 
+      elif manual_logic == "by_time_bucket":
+        det_col, _ = _detect_datetime_column(df_sample)
+        col_candidates = (
+            [det_col]
+            + [c for c in df_sample.columns if c not in (det_col, "_Batch_ID_")]
+            if det_col
+            else [c for c in df_sample.columns if c != "_Batch_ID_"]
+        )
+        col_options = ["__ROW_SEQ__"] + col_candidates
+        time_col = st.selectbox(
+            "时间列（无时间列则按序号分桶）"
+            if lang == "zh"
+            else "Time Column (or Row Buckets)",
+            options=col_options,
+            index=1 if det_col else 0,
+            format_func=lambda c: (
+                ("行序号分桶 (Row_Index)" if lang == "zh" else "Row Index Buckets")
+                if c == "__ROW_SEQ__"
+                else str(c)
+            ),
+            key=f"{prefix_key}_bucket_time_col",
+        )
+        if time_col != "__ROW_SEQ__":
+          bucket_mode = st.selectbox(
+              "时间粒度" if lang == "zh" else "Bucket Granularity",
+              options=["hour", "2h", "4h", "6h", "12h", "day_shift", "day_cal"],
+              index=5,
+              format_func=lambda m: {
+                  "hour": "每小时 (1H)",
+                  "2h": "每 2 小时 (2H)",
+                  "4h": "每 4 小时 (4H)",
+                  "6h": "每 6 小时 (6H)",
+                  "12h": "每 12 小时 (12H)",
+                  "day_shift": "每天·班次口径 (默认 07:00)",
+                  "day_cal": "每天·自然日 (00:00)",
+              }[m],
+              key=f"{prefix_key}_bucket_mode",
+          )
+          if bucket_mode == "day_shift":
+            shift_start_hour = int(
+                st.number_input(
+                    "换班时间点 (0-23)" if lang == "zh" else "Shift Cutoff Hour",
+                    min_value=0,
+                    max_value=23,
+                    value=7,
+                    step=1,
+                    key=f"{prefix_key}_shift_hour",
+                )
+            )
+        else:
+          bucket_row_step = int(
+              st.number_input(
+                  "每桶行数" if lang == "zh" else "Rows per Bucket",
+                  min_value=50,
+                  max_value=200000,
+                  value=2000,
+                  step=500,
+                  key=f"{prefix_key}_bucket_row_step",
+              )
+          )
+
       else:
         det_col, _ = _detect_datetime_column(df_sample)
         col_candidates = (
             [det_col]
-            + [
-                c
-                for c in df_sample.columns
-                if c != det_col and c != "_Batch_ID_"
-            ]
+            + [c for c in df_sample.columns if c not in (det_col, "_Batch_ID_")]
             if det_col
             else [c for c in df_sample.columns if c != "_Batch_ID_"]
         )
@@ -800,6 +1003,50 @@ def _render_batch_identification_controls(
         value=False,
         key=f"{prefix_key}_show_batch_markers",
     )
+    show_date_groups = st.checkbox(
+        "显示日期/星期分组条"
+        if lang == "zh"
+        else "Show Date/Weekday Group Bar",
+        value=True,
+        key=f"{prefix_key}_show_date_groups",
+    )
+    show_all_boundary_lines = st.checkbox(
+        "密集区保留虚线（仅抽稀文字）"
+        if lang == "zh"
+        else "Keep Dashed Lines When Thinning Labels",
+        value=True,
+        key=f"{prefix_key}_keep_all_lines",
+    )
+    shorten_labels = st.checkbox(
+        "精简边界名（去前缀/+2h）"
+        if lang == "zh"
+        else "Shorten Boundary Labels",
+        value=True,
+        key=f"{prefix_key}_shorten_labels",
+    )
+    min_px_gap = float(
+        st.slider(
+            "竖向边界最小间距 (px)" if lang == "zh" else "Min Label Gap (px)",
+            min_value=8,
+            max_value=48,
+            value=16,
+            key=f"{prefix_key}_min_px_gap",
+        )
+    )
+    stagger_levels = int(
+        st.selectbox(
+            "竖向交错层数" if lang == "zh" else "Stagger Levels",
+            options=[1, 2, 3],
+            index=1,
+            key=f"{prefix_key}_stagger_levels",
+        )
+    )
+    legend_position = st.selectbox(
+        "图例位置" if lang == "zh" else "Legend Position",
+        options=["right", "bottom"],
+        index=0,
+        key=f"{prefix_key}_legend_pos",
+    )
 
   return {
       "mode_choice": mode_choice,
@@ -807,16 +1054,35 @@ def _render_batch_identification_controls(
       "file_custom_names": file_custom_names,
       "time_col": time_col,
       "time_ranges_cfg": time_ranges_cfg,
+      "bucket_mode": bucket_mode,
+      "shift_start_hour": shift_start_hour,
+      "bucket_row_step": bucket_row_step,
       "color_by_batch": bool(color_by_batch),
       "show_batch_markers": bool(show_batch_markers),
+      "show_date_groups": bool(show_date_groups),
+      "show_all_boundary_lines": bool(show_all_boundary_lines),
+      "shorten_labels": bool(shorten_labels),
+      "min_px_gap": float(min_px_gap),
+      "stagger_levels": int(stagger_levels),
+      "legend_position": str(legend_position),
   }
 
 
 def _overlay_batch_colors_and_labels(
-    ax, x_seq, batch_arr, plot_kind="scatter", y_vals=None, show_markers=True
+    ax,
+    x_seq,
+    batch_arr,
+    plot_kind="scatter",
+    y_vals=None,
+    show_markers=True,
+    show_all_lines=True,
+    shorten_labels=True,
+    min_px_gap=16.0,
+    stagger_levels=2,
+    show_date_groups=True,
 ):
   if batch_arr is None or len(batch_arr) != len(x_seq) or len(x_seq) == 0:
-    return [], []
+    return [], [], 0.0
 
   ordered_batches = []
   for b_val in batch_arr:
@@ -824,8 +1090,9 @@ def _overlay_batch_colors_and_labels(
     if s_b not in ordered_batches:
       ordered_batches.append(s_b)
 
+  palette_b = _get_batch_palette(len(ordered_batches))
   batch_color_map = {
-      b_name: BATCH_COLORS[i % len(BATCH_COLORS)]
+      b_name: palette_b[i % len(palette_b)]
       for i, b_name in enumerate(ordered_batches)
   }
 
@@ -840,19 +1107,16 @@ def _overlay_batch_colors_and_labels(
       start_i = i
   segments.append((cur_b, start_i, len(batch_arr) - 1))
 
-  y_lo, y_hi = ax.get_ylim()
-  y_span = max(y_hi - y_lo, 1e-6)
-
-  for seg_idx, (b_name, i0, i1) in enumerate(segments):
+  for _, (b_name, i0, i1) in enumerate(segments):
     col_b = batch_color_map[b_name]
     x_seg = x_seq[i0 : i1 + 1]
-    if plot_kind == "mean" and y_vals is not None:
+    if plot_kind in ("mean", "ts") and y_vals is not None:
       ax.plot(
           x_seg,
           y_vals[i0 : i1 + 1],
           color=col_b,
-          lw=2.15,
-          alpha=0.92,
+          lw=1.85 if plot_kind == "ts" else 2.15,
+          alpha=0.90,
           zorder=4,
       )
     elif plot_kind == "scatter" and y_vals is not None:
@@ -866,40 +1130,194 @@ def _overlay_batch_colors_and_labels(
           zorder=3,
       )
 
-    if show_markers:
-      if seg_idx > 0:
-        boundary_x = 0.5 * (float(x_seq[i0 - 1]) + float(x_seq[i0]))
+  extra_bottom_axes = 0.0
+  if show_markers and len(segments) > 1:
+    levels_eff = max(int(stagger_levels), 1)
+    trans_bottom = blended_transform_factory(ax.transData, ax.transAxes)
+    base_y_axes = -0.055 if plot_kind == "mean" else -0.045
+    step_y_axes = 0.078
+    max_level_used = 0
+
+    for seg_idx, (b_name, i0, _) in enumerate(segments):
+      if seg_idx == 0:
+        continue
+      prev_b = segments[seg_idx - 1][0]
+      d_prev, _ = _extract_date_group_key(prev_b)
+      d_cur, _ = _extract_date_group_key(b_name)
+      is_date_boundary = bool(d_prev and d_cur and d_prev != d_cur)
+      boundary_x = 0.5 * (float(x_seq[i0 - 1]) + float(x_seq[i0]))
+
+      if not is_date_boundary and show_all_lines:
         ax.axvline(
             boundary_x,
-            color="#64748B",
+            color="#9CA3AF",
             ls="--",
-            lw=0.85,
+            lw=0.72,
             alpha=0.65,
             zorder=2,
         )
-      mid_x = 0.5 * (float(x_seq[i0]) + float(x_seq[i1]))
-      ax.text(
-          mid_x,
-          y_hi + 0.015 * y_span,
+
+    fig = ax.figure
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    ax_bbox = ax.get_window_extent(renderer=renderer)
+    x_min, x_max = ax.get_xlim()
+    span = max(x_max - x_min, 1e-9)
+
+    occupied_spans_by_lvl = {lvl: [] for lvl in range(levels_eff)}
+    pad_px = max(12.0, float(min_px_gap) * 0.85)
+
+    for seg_idx, (b_name, i0, i1) in enumerate(segments):
+      lbl_txt = format_stacked_batch_label(
           b_name,
-          ha="center",
-          va="bottom",
-          fontsize=8.2,
-          fontweight="bold",
-          color=col_b,
-          fontproperties=FONT_PROP,
+          shorten=shorten_labels,
+          strip_date_prefix=bool(show_date_groups),
+      ).strip()
+      if not lbl_txt or re.fullmatch(r"[\W_]+", lbl_txt):
+        continue
+      mid_x = 0.5 * (float(x_seq[i0]) + float(x_seq[i1]))
+      px_mid = ax_bbox.x0 + ((mid_x - x_min) / span) * ax_bbox.width
+
+      lines_txt = lbl_txt.splitlines()
+      max_line_len = max((len(ln) for ln in lines_txt), default=1)
+      est_half_w = max(14.0, max_line_len * 4.4)
+
+      chosen_lvl = None
+      for lvl_try in range(levels_eff):
+        left_new = px_mid - est_half_w - pad_px
+        right_new = px_mid + est_half_w + pad_px
+        conflict = any(
+            not (right_new < l_old or left_new > r_old)
+            for (l_old, r_old) in occupied_spans_by_lvl[lvl_try]
+        )
+        if not conflict:
+          chosen_lvl = lvl_try
+          break
+
+      if chosen_lvl is None:
+        continue
+
+      occupied_spans_by_lvl[chosen_lvl].append(
+          (px_mid - est_half_w - pad_px, px_mid + est_half_w + pad_px)
+      )
+      max_level_used = max(max_level_used, chosen_lvl)
+      lbl_y = base_y_axes - chosen_lvl * step_y_axes
+
+      seg_x0 = float(x_seq[i0])
+      seg_x1 = float(x_seq[i1])
+      ax.plot(
+          [seg_x0, seg_x0],
+          [0.0, -0.025],
+          transform=trans_bottom,
+          color="#6B7280",
+          lw=0.8,
           clip_on=False,
+          zorder=5,
+      )
+      ax.plot(
+          [seg_x1, seg_x1],
+          [0.0, -0.025],
+          transform=trans_bottom,
+          color="#6B7280",
+          lw=0.8,
+          clip_on=False,
+          zorder=5,
       )
 
-  if show_markers:
-    ax.set_ylim(y_lo, y_hi + 0.075 * y_span)
+      ax.text(
+          mid_x,
+          lbl_y,
+          lbl_txt,
+          transform=trans_bottom,
+          rotation=0,
+          ha="center",
+          va="top",
+          fontsize=7.6,
+          linespacing=1.1,
+          color="#1F2937",
+          fontproperties=FONT_PROP,
+          clip_on=False,
+          zorder=6,
+      )
+
+    batch_band_bottom = (
+        base_y_axes - (max_level_used + 1) * step_y_axes - 0.03
+    )
+    extra_bottom_axes = abs(batch_band_bottom)
+
+    if show_date_groups:
+      date_groups = []
+      for b_name, i0, i1 in segments:
+        d_key, d_disp = _extract_date_group_key(b_name)
+        if not d_key:
+          continue
+        if date_groups and date_groups[-1]["key"] == d_key:
+          date_groups[-1]["i1"] = i1
+        else:
+          date_groups.append(
+              {"key": d_key, "disp": d_disp, "i0": i0, "i1": i1}
+          )
+
+      if date_groups:
+        grp_line_y = batch_band_bottom - 0.025
+        cap_h = 0.028
+        grp_txt_y = grp_line_y - 0.038
+
+        for dg in date_groups:
+          gx0 = float(x_seq[dg["i0"]])
+          gx1 = float(x_seq[dg["i1"]])
+          gmid = 0.5 * (gx0 + gx1)
+
+          ax.plot(
+              [gx0, gx1],
+              [grp_line_y, grp_line_y],
+              transform=trans_bottom,
+              color="#374151",
+              lw=1.3,
+              clip_on=False,
+              zorder=6,
+          )
+          ax.plot(
+              [gx0, gx0],
+              [grp_line_y - cap_h, grp_line_y + cap_h],
+              transform=trans_bottom,
+              color="#374151",
+              lw=1.3,
+              clip_on=False,
+              zorder=6,
+          )
+          ax.plot(
+              [gx1, gx1],
+              [grp_line_y - cap_h, grp_line_y + cap_h],
+              transform=trans_bottom,
+              color="#374151",
+              lw=1.3,
+              clip_on=False,
+              zorder=6,
+          )
+          ax.text(
+              gmid,
+              grp_txt_y,
+              dg["disp"],
+              transform=trans_bottom,
+              ha="center",
+              va="top",
+              fontsize=8.2,
+              fontweight="bold",
+              color="#111827",
+              fontproperties=FONT_PROP,
+              clip_on=False,
+              zorder=6,
+          )
+        extra_bottom_axes = abs(grp_txt_y) + 0.11
 
   leg_handles = []
   leg_labels = []
-  for b_name in ordered_batches:
+  max_leg = 18
+  for b_name in ordered_batches[:max_leg]:
     col_b = batch_color_map[b_name]
     lbl_txt = f"批次: {b_name}"
-    if plot_kind == "mean":
+    if plot_kind in ("mean", "ts"):
       leg_handles.append(
           Line2D([0], [0], marker=None, color=col_b, lw=2.2, label=lbl_txt)
       )
@@ -917,7 +1335,11 @@ def _overlay_batch_colors_and_labels(
           )
       )
     leg_labels.append(lbl_txt)
-  return leg_handles, leg_labels
+  if len(ordered_batches) > max_leg:
+    more_txt = f"... (+{len(ordered_batches) - max_leg} 个批次)"
+    leg_handles.append(Line2D([0], [0], color="none", label=more_txt))
+    leg_labels.append(more_txt)
+  return leg_handles, leg_labels, extra_bottom_axes
 
 
 # ==================== 中英文文案字典 ====================
@@ -928,6 +1350,7 @@ I18N = {
             "单批堆叠分析与多批次对比分析并行工作台 Developed by xu"
         ),
         "lang_label": "界面语言 / Language",
+        "hd_chk": "高清图像模式 (HD 300 DPI，按需开启)",
         "v1_badge": "模式 V1.0",
         "v1_card_title": "单批 / 多同表头批次纵向堆叠分析",
         "v1_card_desc": (
@@ -1020,6 +1443,7 @@ I18N = {
             " Comparison - Developed by xu"
         ),
         "lang_label": "Language / 界面语言",
+        "hd_chk": "HD Image Mode (300 DPI, on demand)",
         "v1_badge": "MODE V1.0",
         "v1_card_title": "Single / Stacked Same-Header Analysis",
         "v1_card_desc": (
@@ -1128,6 +1552,10 @@ I18N = {
 def t(key):
   lang = st.session_state.get("ui_lang", "zh")
   return I18N.get(lang, I18N["zh"]).get(key, key)
+
+
+def get_active_dpi():
+  return DPI_HD if st.session_state.get("hd_mode", False) else DPI_STD
 
 
 def _build_v1_titles_from_base(base_name, lang="zh"):
@@ -1661,6 +2089,7 @@ def cached_prefilter_v2_batch(
 
 def save_fig_with_border(fig, show_outer_border=True, use_tight=False):
   fig.patch.set_facecolor("white")
+  dpi_val = int(round(float(fig.get_dpi() or DPI_STD)))
   buf = io.BytesIO()
   try:
     if use_tight:
@@ -1668,7 +2097,7 @@ def save_fig_with_border(fig, show_outer_border=True, use_tight=False):
         fig.canvas.draw()
         renderer = getattr(fig.canvas, "get_renderer", lambda: None)()
         fig_w_in, fig_h_in = fig.get_size_inches()
-        pad_in = 0.14
+        pad_in = 0.16
         if renderer is not None:
           bbox_in = fig.get_tightbbox(renderer)
           if (
@@ -1695,11 +2124,19 @@ def save_fig_with_border(fig, show_outer_border=True, use_tight=False):
             )
             fig.patches.append(border_rect)
         fig.savefig(
-            buf, format="png", dpi=170, bbox_inches="tight", pad_inches=pad_in
+            buf,
+            format="png",
+            dpi=dpi_val,
+            bbox_inches="tight",
+            pad_inches=pad_in,
         )
       else:
         fig.savefig(
-            buf, format="png", dpi=170, bbox_inches="tight", pad_inches=0.14
+            buf,
+            format="png",
+            dpi=dpi_val,
+            bbox_inches="tight",
+            pad_inches=0.16,
         )
     else:
       if show_outer_border:
@@ -1708,13 +2145,13 @@ def save_fig_with_border(fig, show_outer_border=True, use_tight=False):
       fig.savefig(
           buf,
           format="png",
-          dpi=170,
+          dpi=dpi_val,
           facecolor=fig.get_facecolor(),
           edgecolor=fig.get_edgecolor(),
       )
   except Exception:
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=150)
+    fig.savefig(buf, format="png", dpi=dpi_val)
   plt.close(fig)
   return buf.getvalue()
 
@@ -1742,6 +2179,8 @@ if "app_mode" not in st.session_state:
   st.session_state["app_mode"] = "home"
 if "ui_lang" not in st.session_state:
   st.session_state["ui_lang"] = "zh"
+if "hd_mode" not in st.session_state:
+  st.session_state["hd_mode"] = False
 
 
 def _inject_global_ui_polish():
@@ -1849,7 +2288,6 @@ def render_landing_page():
     render_language_selector("landing", in_sidebar=False)
 
   st.markdown("---")
-
   col_v1, col_v2 = st.columns(2, gap="large")
 
   with col_v1:
@@ -1872,9 +2310,7 @@ def render_landing_page():
     )
     st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
     if st.button(
-        t("v1_btn"),
-        key="enter_v1_btn",
-        use_container_width=True,
+        t("v1_btn"), key="enter_v1_btn", use_container_width=True
     ):
       st.session_state["app_mode"] = "v1"
       st.rerun()
@@ -1899,9 +2335,7 @@ def render_landing_page():
     )
     st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
     if st.button(
-        t("v2_btn"),
-        key="enter_v2_btn",
-        use_container_width=True,
+        t("v2_btn"), key="enter_v2_btn", use_container_width=True
     ):
       st.session_state["app_mode"] = "v2"
       st.rerun()
@@ -1911,6 +2345,14 @@ def render_sidebar_mode_switcher(current_mode):
   _inject_global_ui_polish()
   with st.sidebar:
     render_language_selector(f"sb_{current_mode}", in_sidebar=False)
+    hd_val = st.checkbox(
+        t("hd_chk"),
+        value=bool(st.session_state.get("hd_mode", False)),
+        key=f"hd_mode_chk_{current_mode}",
+    )
+    if hd_val != st.session_state.get("hd_mode", False):
+      st.session_state["hd_mode"] = hd_val
+      st.rerun()
     badge_txt = (
         t("cur_mode_v1") if current_mode == "v1" else t("cur_mode_v2")
     )
@@ -1962,8 +2404,9 @@ def cached_capability_png(
     x_mode_opt="Auto",
     xmin_val=None,
     xmax_val=None,
+    dpi_val=DPI_STD,
 ):
-  fig = plt.figure(figsize=(w_in, h_in), dpi=170)
+  fig = plt.figure(figsize=(w_in, h_in), dpi=int(dpi_val))
   scale_f = min(w_in / 9.6, h_in / 7.2)
   font_panel = max(8.4, 9.5 * scale_f)
   font_title = max(13.0, 15.0 * scale_f)
@@ -2023,7 +2466,6 @@ def cached_capability_png(
   )
 
   x_grid = np.linspace(x_min_c, x_max_c, 500)
-
   line_ov, line_wi = None, None
   if s_ov > 1e-12:
     (line_ov,) = ax_mid.plot(
@@ -2073,7 +2515,6 @@ def cached_capability_png(
         ha="center",
         va="bottom",
         fontsize=lbl_sz,
-        fontweight="normal",
     )
   if x_min_c <= p_usl <= x_max_c:
     ax_mid.text(
@@ -2084,7 +2525,6 @@ def cached_capability_png(
         ha="center",
         va="bottom",
         fontsize=lbl_sz,
-        fontweight="normal",
     )
   if x_min_c <= p_target <= x_max_c:
     ax_mid.text(
@@ -2095,7 +2535,6 @@ def cached_capability_png(
         ha="center",
         va="bottom",
         fontsize=lbl_sz,
-        fontweight="normal",
     )
 
   left_text = (
@@ -2190,8 +2629,9 @@ def cached_box_png(
     show_mean_val,
     decimals,
     show_outer_border,
+    dpi_val=DPI_STD,
 ):
-  fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=170)
+  fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=int(dpi_val))
   df_c = b["df_clean"]
   p_cols = b["cols"]
   p_lsl, p_target, p_usl = b["lsl"], b["target"], b["usl"]
@@ -2223,12 +2663,10 @@ def cached_box_png(
   width_scale = min(w_in / 11.0, 1.15)
   if show_median_val or show_mean_val:
     label_font_size = (
-        (9.5 if n_boxes <= 12 else (8.2 if n_boxes <= 22 else 7.2))
-        * width_scale
-    )
+        9.5 if n_boxes <= 12 else (8.2 if n_boxes <= 22 else 7.2)
+    ) * width_scale
     x_offset = box_width * 0.54
     fmt_str = f"{{:.{decimals}f}}"
-
     y_min_cur, y_max_cur = ax.get_ylim()
     y_span_cur = max(y_max_cur - y_min_cur, 1e-6)
 
@@ -2236,7 +2674,6 @@ def cached_box_png(
       x_pos = (idx + 1) + x_offset
       med_v = float(np.median(arr)) if show_median_val else None
       mean_v = float(np.mean(arr)) if show_mean_val else None
-
       if show_median_val and show_mean_val:
         min_gap = y_span_cur * 0.036
         y_med_txt, y_mean_txt = med_v, mean_v
@@ -2285,7 +2722,6 @@ def cached_box_png(
             fontsize=label_font_size,
             color="#000000",
         )
-
     ax.set_xlim(0.4, n_boxes + 1.1)
 
   ax_r = ax.twinx()
@@ -2299,7 +2735,6 @@ def cached_box_png(
       [f"{p_lsl}", f"{p_target}", f"{p_usl}"],
       color="#DC2626",
       fontsize=9.5,
-      fontweight="normal",
   )
 
   ax.set_title(
@@ -2324,16 +2759,37 @@ def cached_box_png(
   return save_fig_with_border(fig, show_outer_border, use_tight=False)
 
 
-def _apply_full_legend(ax, handles, labels, w_in, h_in):
+def _apply_full_legend(
+    ax, handles, labels, w_in, h_in, legend_position="right", extra_bottom_offset=0.0
+):
   n_items = len(handles)
   if n_items == 0:
     return
-
   leg_fs = 8.8 if n_items > 24 else 9.5
   title_fs = 10.2
-
-  if n_items > 26:
-    n_cols_right = 2
+  if legend_position == "bottom":
+    y_anchor = -0.22 - max(0.0, float(extra_bottom_offset))
+    leg = ax.legend(
+        handles,
+        labels,
+        title="Variables" if n_items <= 45 else f"Variables ({n_items})",
+        bbox_to_anchor=(0.5, y_anchor),
+        loc="upper center",
+        ncol=min(4, max(1, n_items)),
+        prop=FONT_PROP,
+        fontsize=max(8.2, leg_fs - 0.4),
+        labelspacing=0.28,
+        columnspacing=1.0,
+        handlelength=1.6,
+        handletextpad=0.4,
+        borderpad=0.35,
+        frameon=True,
+        facecolor="white",
+        edgecolor="#D1D5DB",
+    )
+  else:
+    n_cols_right = 2 if n_items > 26 else 1
+    sp = 0.22 if n_items > 24 else (0.28 if n_items > 14 else 0.42)
     leg = ax.legend(
         handles,
         labels,
@@ -2343,7 +2799,7 @@ def _apply_full_legend(ax, handles, labels, w_in, h_in):
         ncol=n_cols_right,
         prop=FONT_PROP,
         fontsize=max(8.2, leg_fs - 0.4),
-        labelspacing=0.22,
+        labelspacing=sp,
         columnspacing=0.8,
         handlelength=1.6,
         handletextpad=0.4,
@@ -2352,29 +2808,8 @@ def _apply_full_legend(ax, handles, labels, w_in, h_in):
         facecolor="white",
         edgecolor="#D1D5DB",
     )
-    leg.get_title().set_fontsize(title_fs)
-    leg.get_title().set_fontproperties(FONT_PROP)
-  else:
-    sp = 0.28 if n_items > 14 else 0.42
-    leg = ax.legend(
-        handles,
-        labels,
-        title="Variables",
-        bbox_to_anchor=(1.015, 1.0),
-        loc="upper left",
-        ncol=1,
-        prop=FONT_PROP,
-        fontsize=leg_fs,
-        labelspacing=sp,
-        handlelength=1.8,
-        handletextpad=0.45,
-        borderpad=0.4,
-        frameon=True,
-        facecolor="white",
-        edgecolor="#D1D5DB",
-    )
-    leg.get_title().set_fontsize(title_fs)
-    leg.get_title().set_fontproperties(FONT_PROP)
+  leg.get_title().set_fontsize(title_fs)
+  leg.get_title().set_fontproperties(FONT_PROP)
 
 
 @st.cache_data(show_spinner=False)
@@ -2391,8 +2826,15 @@ def cached_time_series_png(
     show_outer_border,
     color_by_batch=False,
     show_batch_markers=False,
+    show_all_boundary_lines=True,
+    shorten_labels=True,
+    min_px_gap=16.0,
+    stagger_levels=2,
+    legend_position="right",
+    show_date_groups=True,
+    dpi_val=DPI_STD,
 ):
-  fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=170)
+  fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=int(dpi_val))
   df_c = b["df_clean"]
   p_cols = b["cols"]
   p_lsl, p_target, p_usl = b["lsl"], b["target"], b["usl"]
@@ -2405,16 +2847,13 @@ def cached_time_series_png(
     x_label_text = "Filtered Sequence Index (1..N)"
 
   has_batch_col = color_by_batch and ("_Batch_ID_" in df_c.columns)
-  batch_arr = df_c["_Batch_ID_"].to_numpy() if has_batch_col else None
+  batch_arr = df_c["_Batch_ID_"].astype(str).to_numpy() if has_batch_col else None
 
   if has_batch_col and batch_arr is not None and len(batch_arr) > 0:
-    ordered_b = []
-    for bv in batch_arr:
-      sb = str(bv)
-      if sb not in ordered_b:
-        ordered_b.append(sb)
+    ordered_b = list(dict.fromkeys(str(bv) for bv in batch_arr))
+    palette_b = _get_batch_palette(len(ordered_b))
     b_cmap = {
-        bn: BATCH_COLORS[i % len(BATCH_COLORS)] for i, bn in enumerate(ordered_b)
+        bn: palette_b[i % len(palette_b)] for i, bn in enumerate(ordered_b)
     }
     for idx, col_name in enumerate(p_cols):
       y_col = df_c[col_name].to_numpy(dtype=float)
@@ -2431,7 +2870,6 @@ def cached_time_series_png(
     markers = ["o", "s", "D", "^", "v", "<", ">", "p", "h", "X"]
     palette = _get_distinct_palette(len(p_cols))
     step_mark = max(1, len(x_seq) // 120)
-
     for idx, col_name in enumerate(p_cols):
       y_col = df_c[col_name].to_numpy(dtype=float)
       ax.plot(
@@ -2458,15 +2896,20 @@ def cached_time_series_png(
   ):
     ax.set_ylim(ymin_val, ymax_val)
 
-  extra_h, extra_l = [], []
+  extra_h, extra_l, batch_bot_offset = [], [], 0.0
   if has_batch_col:
-    extra_h, extra_l = _overlay_batch_colors_and_labels(
+    extra_h, extra_l, batch_bot_offset = _overlay_batch_colors_and_labels(
         ax,
         x_seq,
         batch_arr,
         plot_kind="ts",
         y_vals=None,
         show_markers=show_batch_markers,
+        show_all_lines=show_all_boundary_lines,
+        shorten_labels=shorten_labels,
+        min_px_gap=min_px_gap,
+        stagger_levels=stagger_levels,
+        show_date_groups=show_date_groups,
     )
 
   width_scale = min(w_in / 11.0, 1.15)
@@ -2474,21 +2917,51 @@ def cached_time_series_png(
       title_str,
       fontsize=max(13.0, 15.0 * width_scale),
       fontweight="bold",
-      pad=18 if has_batch_col and show_batch_markers else 13,
+      pad=13,
       fontproperties=FONT_PROP,
   )
-  ax.set_xlabel(x_label_text, fontsize=11.0, color="#374151")
+  if has_batch_col and show_batch_markers:
+    ax.set_xticks([])
+    ax.tick_params(
+        axis="x", which="both", bottom=False, top=False, labelbottom=False
+    )
+  else:
+    ax.set_xlabel(x_label_text, fontsize=11.0, color="#374151")
   ax.set_ylabel("Value", fontsize=11.0, color="#374151")
-  ax.tick_params(axis="both", labelsize=9.8, colors="#374151")
+  ax.tick_params(axis="y", labelsize=9.8, colors="#374151")
   _style_closed_axes(ax, grid_y=True, grid_x=True)
 
   handles, labels_ts = ax.get_legend_handles_labels()
   if extra_h:
     handles = list(handles) + extra_h
     labels_ts = list(labels_ts) + extra_l
-  _apply_full_legend(ax, handles, labels_ts, w_in, h_in)
+  extra_bot = (
+      (batch_bot_offset + (0.08 if legend_position == "bottom" else 0.02))
+      if (has_batch_col and show_batch_markers)
+      else 0.0
+  )
+  _apply_full_legend(
+      ax,
+      handles,
+      labels_ts,
+      w_in,
+      h_in,
+      legend_position=legend_position,
+      extra_bottom_offset=extra_bot,
+  )
 
-  plt.tight_layout(pad=1.0)
+  if has_batch_col and show_batch_markers:
+    bottom_margin = min(
+        0.72,
+        0.22
+        + 0.085 * max(int(stagger_levels), 1)
+        + (0.12 if show_date_groups else 0.0)
+        + (0.12 if legend_position == "bottom" else 0.0),
+    )
+  else:
+    bottom_margin = 0.24 if legend_position == "bottom" else 0.12
+  plt.subplots_adjust(bottom=bottom_margin)
+  plt.tight_layout(rect=[0.0, max(0.0, bottom_margin - 0.10), 1.0, 1.0], pad=1.0)
   return save_fig_with_border(fig, show_outer_border, use_tight=True)
 
 
@@ -2507,8 +2980,15 @@ def cached_scatter_series_png(
     show_outer_border,
     color_by_batch=False,
     show_batch_markers=False,
+    show_all_boundary_lines=True,
+    shorten_labels=True,
+    min_px_gap=16.0,
+    stagger_levels=2,
+    legend_position="right",
+    show_date_groups=True,
+    dpi_val=DPI_STD,
 ):
-  fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=170)
+  fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=int(dpi_val))
   df_c = b["df_clean"]
   p_cols = b["cols"]
   p_lsl, p_target, p_usl = b["lsl"], b["target"], b["usl"]
@@ -2521,22 +3001,20 @@ def cached_scatter_series_png(
     x_label_text = "Filtered Sequence Index (1..N)"
 
   n_pts = len(x_seq)
-  if point_size is None:
-    pt_s = 5.0 if n_pts > 5000 else (7.5 if n_pts > 1500 else 11.5)
-  else:
-    pt_s = float(point_size)
+  pt_s = (
+      (5.0 if n_pts > 5000 else (7.5 if n_pts > 1500 else 11.5))
+      if point_size is None
+      else float(point_size)
+  )
 
   has_batch_col = color_by_batch and ("_Batch_ID_" in df_c.columns)
-  batch_arr = df_c["_Batch_ID_"].to_numpy() if has_batch_col else None
+  batch_arr = df_c["_Batch_ID_"].astype(str).to_numpy() if has_batch_col else None
 
   if has_batch_col and batch_arr is not None and len(batch_arr) > 0:
-    ordered_b = []
-    for bv in batch_arr:
-      sb = str(bv)
-      if sb not in ordered_b:
-        ordered_b.append(sb)
+    ordered_b = list(dict.fromkeys(str(bv) for bv in batch_arr))
+    palette_b = _get_batch_palette(len(ordered_b))
     b_cmap = {
-        bn: BATCH_COLORS[i % len(BATCH_COLORS)] for i, bn in enumerate(ordered_b)
+        bn: palette_b[i % len(palette_b)] for i, bn in enumerate(ordered_b)
     }
     for col_name in p_cols:
       y_col = df_c[col_name].to_numpy(dtype=float)
@@ -2554,7 +3032,6 @@ def cached_scatter_series_png(
   else:
     markers = ["o", "s", "D", "^", "v", "<", ">", "p", "h", "X"]
     palette = _get_distinct_palette(len(p_cols))
-
     for idx, col_name in enumerate(p_cols):
       y_col = df_c[col_name].to_numpy(dtype=float)
       ax.scatter(
@@ -2580,15 +3057,20 @@ def cached_scatter_series_png(
   ):
     ax.set_ylim(ymin_val, ymax_val)
 
-  extra_h, extra_l = [], []
+  extra_h, extra_l, batch_bot_offset = [], [], 0.0
   if has_batch_col:
-    extra_h, extra_l = _overlay_batch_colors_and_labels(
+    extra_h, extra_l, batch_bot_offset = _overlay_batch_colors_and_labels(
         ax,
         x_seq,
         batch_arr,
         plot_kind="scatter",
         y_vals=None,
         show_markers=show_batch_markers,
+        show_all_lines=show_all_boundary_lines,
+        shorten_labels=shorten_labels,
+        min_px_gap=min_px_gap,
+        stagger_levels=stagger_levels,
+        show_date_groups=show_date_groups,
     )
 
   width_scale = min(w_in / 11.0, 1.15)
@@ -2596,21 +3078,51 @@ def cached_scatter_series_png(
       title_str,
       fontsize=max(13.0, 15.0 * width_scale),
       fontweight="bold",
-      pad=18 if has_batch_col and show_batch_markers else 13,
+      pad=13,
       fontproperties=FONT_PROP,
   )
-  ax.set_xlabel(x_label_text, fontsize=11.0, color="#374151")
+  if has_batch_col and show_batch_markers:
+    ax.set_xticks([])
+    ax.tick_params(
+        axis="x", which="both", bottom=False, top=False, labelbottom=False
+    )
+  else:
+    ax.set_xlabel(x_label_text, fontsize=11.0, color="#374151")
   ax.set_ylabel("Value", fontsize=11.0, color="#374151")
-  ax.tick_params(axis="both", labelsize=9.8, colors="#374151")
+  ax.tick_params(axis="y", labelsize=9.8, colors="#374151")
   _style_closed_axes(ax, grid_y=True, grid_x=True)
 
   handles, labels_sc = ax.get_legend_handles_labels()
   if extra_h:
     handles = list(handles) + extra_h
     labels_sc = list(labels_sc) + extra_l
-  _apply_full_legend(ax, handles, labels_sc, w_in, h_in)
+  extra_bot = (
+      (batch_bot_offset + (0.08 if legend_position == "bottom" else 0.02))
+      if (has_batch_col and show_batch_markers)
+      else 0.0
+  )
+  _apply_full_legend(
+      ax,
+      handles,
+      labels_sc,
+      w_in,
+      h_in,
+      legend_position=legend_position,
+      extra_bottom_offset=extra_bot,
+  )
 
-  plt.tight_layout(pad=1.0)
+  if has_batch_col and show_batch_markers:
+    bottom_margin = min(
+        0.72,
+        0.22
+        + 0.085 * max(int(stagger_levels), 1)
+        + (0.12 if show_date_groups else 0.0)
+        + (0.12 if legend_position == "bottom" else 0.0),
+    )
+  else:
+    bottom_margin = 0.24 if legend_position == "bottom" else 0.12
+  plt.subplots_adjust(bottom=bottom_margin)
+  plt.tight_layout(rect=[0.0, max(0.0, bottom_margin - 0.10), 1.0, 1.0], pad=1.0)
   return save_fig_with_border(fig, show_outer_border, use_tight=True)
 
 
@@ -2629,8 +3141,14 @@ def cached_row_mean_png(
     lang="zh",
     color_by_batch=False,
     show_batch_markers=False,
+    show_all_boundary_lines=True,
+    shorten_labels=True,
+    min_px_gap=16.0,
+    stagger_levels=2,
+    show_date_groups=True,
+    dpi_val=DPI_STD,
 ):
-  fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=170)
+  fig, ax = plt.subplots(figsize=(w_in, h_in), dpi=int(dpi_val))
   fig.patch.set_facecolor("white")
   ax.set_facecolor("white")
 
@@ -2674,7 +3192,7 @@ def cached_row_mean_png(
   )
 
   has_batch_col = color_by_batch and ("_Batch_ID_" in df_c.columns)
-  batch_arr = df_c["_Batch_ID_"].to_numpy() if has_batch_col else None
+  batch_arr = df_c["_Batch_ID_"].astype(str).to_numpy() if has_batch_col else None
 
   if not has_batch_col:
     ax.plot(
@@ -2707,20 +3225,24 @@ def cached_row_mean_png(
   if len(x_seq) >= 2 and x_seq[-1] > x_seq[0]:
     ax.set_xlim(x_seq[0], x_seq[-1])
 
-  extra_h, extra_l = [], []
+  extra_h, _, batch_bot_offset = [], [], 0.0
   if has_batch_col:
-    extra_h, extra_l = _overlay_batch_colors_and_labels(
+    extra_h, _, batch_bot_offset = _overlay_batch_colors_and_labels(
         ax,
         x_seq,
         batch_arr,
         plot_kind="mean",
         y_vals=y_mean_series,
         show_markers=show_batch_markers,
+        show_all_lines=show_all_boundary_lines,
+        shorten_labels=shorten_labels,
+        min_px_gap=min_px_gap,
+        stagger_levels=stagger_levels,
+        show_date_groups=show_date_groups,
     )
 
-  ax.spines["top"].set_visible(False)
-  ax.spines["right"].set_visible(False)
-  ax.spines["left"].set_visible(False)
+  for side in ("top", "right", "left"):
+    ax.spines[side].set_visible(False)
   ax.spines["bottom"].set_visible(True)
   ax.spines["bottom"].set_color(c_grid)
   ax.spines["bottom"].set_linewidth(0.75)
@@ -2737,7 +3259,12 @@ def cached_row_mean_png(
   ax.tick_params(axis="y", labelsize=tick_fs, colors=c_text, length=0, pad=6)
   ax.tick_params(axis="x", labelsize=tick_fs, colors=c_text, length=0, pad=5)
 
-  if len(x_seq) > 1:
+  if has_batch_col and show_batch_markers:
+    ax.set_xticks([])
+    ax.tick_params(
+        axis="x", which="both", bottom=False, top=False, labelbottom=False
+    )
+  elif len(x_seq) > 1:
     max_labels = max(16, min(48, int(w_in * 3.4)))
     step = max(1, int(np.ceil(len(x_seq) / max_labels)))
     tick_idx = list(range(0, len(x_seq) - 1, step))
@@ -2758,7 +3285,7 @@ def cached_row_mean_png(
       fontsize=title_fs,
       fontweight="normal",
       color=c_text,
-      pad=18 if has_batch_col and show_batch_markers else 12,
+      pad=12,
       fontproperties=FONT_PROP,
   )
 
@@ -2768,25 +3295,34 @@ def cached_row_mean_png(
         Line2D([0], [0], color=c_usl, lw=2.2, label="规格上限"),
         Line2D([0], [0], color=c_lsl, lw=2.2, label="规格下限"),
     ]
-    if not has_batch_col:
-      leg_items.append(Line2D([0], [0], color=c_mean, lw=2.4, label="平均值"))
-    else:
-      leg_items.extend(extra_h)
   else:
     leg_items = [
         Line2D([0], [0], color=c_target, lw=2.2, label="Target"),
         Line2D([0], [0], color=c_usl, lw=2.2, label="USL"),
         Line2D([0], [0], color=c_lsl, lw=2.2, label="LSL"),
     ]
-    if not has_batch_col:
-      leg_items.append(Line2D([0], [0], color=c_mean, lw=2.4, label="Mean"))
-    else:
-      leg_items.extend(extra_h)
+  if not has_batch_col:
+    leg_items.append(
+        Line2D(
+            [0],
+            [0],
+            color=c_mean,
+            lw=2.4,
+            label="平均值" if lang == "zh" else "Mean",
+        )
+    )
+  else:
+    leg_items.extend(extra_h)
 
+  leg_y = (
+      -(batch_bot_offset + 0.05)
+      if (has_batch_col and show_batch_markers)
+      else -0.14
+  )
   leg = ax.legend(
       handles=leg_items,
       loc="upper center",
-      bbox_to_anchor=(0.5, -0.14),
+      bbox_to_anchor=(0.5, leg_y),
       ncol=min(5, max(3, len(leg_items))),
       frameon=False,
       prop=FONT_PROP,
@@ -2798,7 +3334,18 @@ def cached_row_mean_png(
   for txt in leg.get_texts():
     txt.set_color(c_text)
 
-  plt.tight_layout(pad=0.85)
+  bottom_margin = (
+      min(
+          0.72,
+          0.20
+          + 0.085 * max(int(stagger_levels), 1)
+          + (0.12 if show_date_groups else 0.0),
+      )
+      if (has_batch_col and show_batch_markers)
+      else 0.16
+  )
+  plt.subplots_adjust(bottom=bottom_margin)
+  plt.tight_layout(rect=[0.0, max(0.0, bottom_margin - 0.12), 1.0, 1.0], pad=0.85)
   return save_fig_with_border(fig, show_outer_border, use_tight=True)
 
 
@@ -2818,12 +3365,13 @@ def cached_v2_grouped_histogram_png(
     xmax_val=None,
     lang="zh",
     color_by_batch=False,
+    dpi_val=DPI_STD,
 ):
   active_labels = [lbl for lbl in batch_labels_all if lbl in p_batch_dict]
   first_b = p_batch_dict[active_labels[0]]
   p_lsl, p_target, p_usl = first_b["lsl"], first_b["target"], first_b["usl"]
 
-  fig, ax = plt.subplots(figsize=(11.8, 6.0), dpi=170)
+  fig, ax = plt.subplots(figsize=(11.8, 6.0), dpi=int(dpi_val))
   _style_closed_axes(ax, grid_y=True, grid_x=False)
 
   all_concat = np.concatenate(
@@ -2849,6 +3397,7 @@ def cached_v2_grouped_histogram_png(
 
   max_y_val = 1.0
   x_curve = np.linspace(x_min_d, x_max_d, 400)
+  palette_b = _get_batch_palette(len(active_labels))
 
   for idx, lbl in enumerate(active_labels):
     b = p_batch_dict[lbl]
@@ -2860,7 +3409,7 @@ def cached_v2_grouped_histogram_png(
     )
     vals_plot = vals_in if len(vals_in) >= 1 else vals_raw
     if color_by_batch:
-      col_fill = BATCH_COLORS[idx % len(BATCH_COLORS)]
+      col_fill = palette_b[idx % len(palette_b)]
       col_edge = BATCH_EDGE_COLORS[idx % len(BATCH_EDGE_COLORS)]
     else:
       col_fill = "#78A2CC"
@@ -2884,9 +3433,7 @@ def cached_v2_grouped_histogram_png(
       sd_v = float(np.std(vals_raw, ddof=1))
       if sd_v > 1e-12:
         pdf_y = stats.norm.pdf(x_curve, mu_v, sd_v)
-        curve_y = (
-            pdf_y if is_density else pdf_y * len(vals_plot) * bin_width
-        )
+        curve_y = pdf_y if is_density else pdf_y * len(vals_plot) * bin_width
         max_y_val = max(max_y_val, float(np.max(curve_y)))
         fit_tag = "正态拟合" if lang == "zh" else "Normal Fit"
         ax.plot(
@@ -2941,7 +3488,6 @@ def cached_v2_grouped_histogram_png(
       fontproperties=FONT_PROP,
   )
   ax.tick_params(axis="both", labelsize=10.0, colors="#374151")
-
   ax.legend(
       prop=FONT_PROP,
       fontsize=9.4,
@@ -2964,12 +3510,13 @@ def cached_v2_multi_batch_comparison_png(
     show_outer_border,
     lang="zh",
     color_by_batch=False,
+    dpi_val=DPI_STD,
 ):
   active_labels = [lbl for lbl in batch_labels_all if lbl in p_batch_dict]
   first_b = p_batch_dict[active_labels[0]]
   p_lsl, p_target, p_usl = first_b["lsl"], first_b["target"], first_b["usl"]
 
-  fig = plt.figure(figsize=(12.6, 6.4), dpi=170)
+  fig = plt.figure(figsize=(12.6, 6.4), dpi=int(dpi_val))
   gs = fig.add_gridspec(1, 2, width_ratios=[2.2, 1.25], wspace=0.26)
   ax_dist = fig.add_subplot(gs[0, 0])
   ax_kpi = fig.add_subplot(gs[0, 1])
@@ -2983,10 +3530,11 @@ def cached_v2_multi_batch_comparison_png(
   x_min = min(p_lsl - 0.15 * span, float(np.min(all_concat)) - 0.05 * span)
   x_max = max(p_usl + 0.15 * span, float(np.max(all_concat)) + 0.05 * span)
   x_grid = np.linspace(x_min, x_max, 400)
+  palette_b = _get_batch_palette(len(active_labels))
 
   for idx, lbl in enumerate(active_labels):
     b = p_batch_dict[lbl]
-    col = BATCH_COLORS[idx % len(BATCH_COLORS)] if color_by_batch else "#1F64B8"
+    col = palette_b[idx % len(palette_b)] if color_by_batch else "#1F64B8"
     s_ov = b["std_overall"]
     if s_ov > 1e-12:
       ax_dist.plot(
@@ -3011,7 +3559,6 @@ def cached_v2_multi_batch_comparison_png(
       ha="center",
       va="top",
       fontsize=9.0,
-      fontweight="normal",
   )
   ax_dist.text(
       p_usl,
@@ -3021,7 +3568,6 @@ def cached_v2_multi_batch_comparison_png(
       ha="center",
       va="top",
       fontsize=9.0,
-      fontweight="normal",
   )
   ax_dist.text(
       p_target,
@@ -3031,7 +3577,6 @@ def cached_v2_multi_batch_comparison_png(
       ha="center",
       va="top",
       fontsize=9.0,
-      fontweight="normal",
   )
 
   ax_dist.set_title(
@@ -3108,13 +3653,13 @@ def cached_v2_multi_batch_comparison_png(
           va="bottom",
           fontsize=9.0,
           color="#1E293B",
-          fontweight="normal",
       )
 
   ax_kpi.set_xticks(x_pos)
   ax_kpi.set_xticklabels(
       [lbl.split(":")[0] for lbl in active_labels],
-      fontsize=9.8,
+      fontsize=9.2 if len(active_labels) > 8 else 9.8,
+      rotation=30 if len(active_labels) > 6 else 0,
       color="#374151",
       fontproperties=FONT_PROP,
   )
@@ -3156,28 +3701,23 @@ def cached_v2_multi_batch_mean_trend_png(
     show_outer_border,
     lang="zh",
     color_by_batch=False,
+    dpi_val=DPI_STD,
 ):
   active_labels = [lbl for lbl in batch_labels_all if lbl in p_batch_dict]
   first_b = p_batch_dict[active_labels[0]]
   p_lsl, p_target, p_usl = first_b["lsl"], first_b["target"], first_b["usl"]
 
-  fig, ax = plt.subplots(figsize=(13.0, 5.6), dpi=170)
+  fig, ax = plt.subplots(figsize=(13.0, 5.6), dpi=int(dpi_val))
   _style_closed_axes(ax, grid_y=True, grid_x=False)
 
   max_len = 1
+  palette_b = _get_batch_palette(len(active_labels))
   for idx, lbl in enumerate(active_labels):
     y_m = p_batch_dict[lbl]["df_clean"]["_Row_Mean_"].to_numpy(dtype=float)
     x_s = np.arange(1, len(y_m) + 1)
     max_len = max(max_len, len(y_m))
-    col_b = BATCH_COLORS[idx % len(BATCH_COLORS)] if color_by_batch else "#1F64B8"
-    ax.plot(
-        x_s,
-        y_m,
-        color=col_b,
-        lw=1.9,
-        alpha=0.88,
-        label=lbl,
-    )
+    col_b = palette_b[idx % len(palette_b)] if color_by_batch else "#1F64B8"
+    ax.plot(x_s, y_m, color=col_b, lw=1.9, alpha=0.88, label=lbl)
 
   ax.axhline(
       p_usl, color="#DC2626", ls="--", lw=1.2, label=f"USL ({p_usl})"
@@ -3344,6 +3884,7 @@ def _render_flat_group_names_panel(
 def run_v1_app():
   render_sidebar_mode_switcher("v1")
   lang = st.session_state.get("ui_lang", "zh")
+  active_dpi = get_active_dpi()
 
   def render_v1_header(stacked_info_text=None):
     st.markdown(
@@ -3353,7 +3894,7 @@ def run_v1_app():
         unsafe_allow_html=True,
     )
     st.title(t("app_title"))
-    st.caption("Created by xu")
+    st.caption(f"Created by xu · {active_dpi} DPI")
     if stacked_info_text:
       st.markdown(
           f"<div style='border-left:4px solid #64748B;background:rgba(100,116,139,0.08);"
@@ -3382,11 +3923,9 @@ def run_v1_app():
     except Exception as exc:
       st.error(f"[{up_f.name}] Error: {exc}")
       st.stop()
-    file_sheets_list.append({
-        "idx": f_idx,
-        "name": up_f.name,
-        "sheets": s_dict,
-    })
+    file_sheets_list.append(
+        {"idx": f_idx, "name": up_f.name, "sheets": s_dict}
+    )
 
   common_sheet_names = [
       sh
@@ -3398,7 +3937,6 @@ def run_v1_app():
       if common_sheet_names
       else list(file_sheets_list[0]["sheets"].keys())
   )
-
   selected_sheet = st.sidebar.selectbox(
       t("sheet_sel"), sheet_options, key="v1_sheet_sel"
   )
@@ -3421,9 +3959,7 @@ def run_v1_app():
       continue
 
     src_label = (
-        item["name"]
-        if len(s_map) == 1
-        else f"{item['name']} [{actual_sh}]"
+        item["name"] if len(s_map) == 1 else f"{item['name']} [{actual_sh}]"
     )
     part_df.insert(0, "File_Row", np.arange(1, len(part_df) + 1))
     part_df.insert(0, "Source_Batch", src_label)
@@ -3462,31 +3998,39 @@ def run_v1_app():
       time_col=batch_cfg_v1["time_col"],
       time_ranges_cfg=batch_cfg_v1["time_ranges_cfg"],
       default_fallback_label=os.path.splitext(file_sheets_list[0]["name"])[0],
+      bucket_mode=batch_cfg_v1["bucket_mode"],
+      shift_start_hour=batch_cfg_v1["shift_start_hour"],
+      bucket_row_step=batch_cfg_v1["bucket_row_step"],
   )
 
-  batch_slice_items = []
-  seen_b_labels = []
-  for b_val in assigned_temp["_Batch_ID_"].astype(str):
-    if b_val not in seen_b_labels:
-      seen_b_labels.append(b_val)
-  for b_lbl in seen_b_labels:
-    sub_b_df = (
-        assigned_temp[assigned_temp["_Batch_ID_"].astype(str) == b_lbl]
-        .copy()
-        .reset_index(drop=True)
-    )
-    batch_slice_items.append({"label": b_lbl, "df": sub_b_df})
+  seen_b_labels = list(dict.fromkeys(assigned_temp["_Batch_ID_"].astype(str)))
+  batch_slice_items = [
+      {
+          "label": b_lbl,
+          "df": assigned_temp[assigned_temp["_Batch_ID_"].astype(str) == b_lbl]
+          .copy()
+          .reset_index(drop=True),
+      }
+      for b_lbl in seen_b_labels
+  ]
 
+  bucket_sig = (
+      f"{batch_cfg_v1['manual_logic']}:{batch_cfg_v1['bucket_mode']}:"
+      f"{batch_cfg_v1['shift_start_hour']}:{batch_cfg_v1['time_col']}"
+  )
   ordered_slices, _ = _sort_and_adjust_batches(
       batch_items=batch_slice_items,
-      prefix_key=f"v1_bsort_{dataset_key}",
+      prefix_key=f"v1_bsort_{dataset_key}_{bucket_sig}",
       lang=lang,
       time_anchor="min",
   )
 
   final_batch_order = [str(it["label"]) for it in ordered_slices]
-  df_raw = pd.concat([it["df"] for it in ordered_slices], ignore_index=True)
-  df_raw = df_raw.dropna(how="all").reset_index(drop=True)
+  df_raw = (
+      pd.concat([it["df"] for it in ordered_slices], ignore_index=True)
+      .dropna(how="all")
+      .reset_index(drop=True)
+  )
   df_raw.insert(0, "Row_Index", np.arange(1, len(df_raw) + 1))
   df_raw["_Batch_ID_"] = pd.Categorical(
       df_raw["_Batch_ID_"].astype(str),
@@ -3510,7 +4054,7 @@ def run_v1_app():
           f"<strong>多批次堆叠合并状态：</strong>已将"
           f" <strong>{len(stacked_parts)} 个文件</strong> 纵向堆叠，"
           f"合计 <strong>{len(df_raw)} 行</strong>（{' → '.join(used_sources)}）；"
-          f"当前批次顺序：<strong>{b_summary_str}</strong>。"
+          f"当前批次/分桶顺序：<strong>{b_summary_str}</strong>。"
       )
     else:
       stacked_banner = (
@@ -3543,10 +4087,7 @@ def run_v1_app():
   spec_info = detect_spec_from_columns(df_raw, df_raw.columns)
   measurement_candidates = [
       c for c in numeric_cols_all if c not in spec_info["spec_cols"]
-  ]
-  if not measurement_candidates:
-    measurement_candidates = numeric_cols_all
-
+  ] or numeric_cols_all
   _, inferred_groups = infer_parameter_groups(measurement_candidates)
 
   if st.session_state.get("v1_active_dataset_key") != dataset_key:
@@ -3564,7 +4105,6 @@ def run_v1_app():
       "v1_project_groups_map", {k: list(v) for k, v in inferred_groups.items()}
   )
   available_proj_names = list(proj_map.keys())
-
   draft_default = [
       p
       for p in st.session_state.get("v1_draft_projects", [])
@@ -3627,7 +4167,6 @@ def run_v1_app():
   current_snapshot = {
       p: list(proj_map.get(p, [])) for p in current_selected_non_empty
   }
-
   if (
       current_selected_non_empty != prev_confirmed
       or current_snapshot != prev_snapshot
@@ -3647,7 +4186,6 @@ def run_v1_app():
       )
     else:
       mid, half_tol = 0.0, 1.0
-
     rec_lsl = (
         s_info["lsl"] if s_info["lsl"] is not None else round(mid - half_tol, 4)
     )
@@ -3665,7 +4203,6 @@ def run_v1_app():
     return float(rec_lsl), float(rec_target), float(rec_usl)
 
   specs_map = st.session_state.setdefault("v1_project_specs_map", {})
-
   for p_name in current_selected_non_empty:
     p_key = f"{dataset_key}::{p_name}"
     if p_key not in specs_map:
@@ -3758,13 +4295,9 @@ def run_v1_app():
       )
     else:
       st.warning(
-          f"项目或通道列已变更（已选 {len(current_selected_non_empty)}"
-          f" 项），请点击左侧「{t('btn_gen')}」应用更改。"
+          f"项目或通道列已变更（已选 {len(current_selected_non_empty)} 项），请点击左侧「{t('btn_gen')}」应用更改。"
           if lang == "zh"
-          else (
-              f"Selection changed ({len(current_selected_non_empty)}"
-              f" selected). Click '{t('btn_gen')}' on the left to update."
-          )
+          else f"Selection changed ({len(current_selected_non_empty)} selected). Click '{t('btn_gen')}' on the left to update."
       )
     st.stop()
 
@@ -3773,7 +4306,6 @@ def run_v1_app():
       for p in st.session_state.get("v1_confirmed_projects", [])
       if p in available_proj_names and len(proj_map.get(p, [])) > 0
   ]
-
   if not confirmed_projects:
     render_v1_header(stacked_banner)
     render_selection_callout(
@@ -3797,7 +4329,6 @@ def run_v1_app():
       index=0,
       key=f"v1_spike_mode_{dataset_key}",
   )
-
   spike_param_val = 15.0
   pt_min_val, pt_max_val = None, None
   if spike_mode == "智能抗差识别（偏离中位数 N 倍 MAD）":
@@ -3846,7 +4377,7 @@ def run_v1_app():
         format="%.4f",
         key=f"v1_pt_max_{dataset_key}",
     )
-    spike_action = st.sidebar.selectbox(
+    spike_action = sp_c2.selectbox(
         "异常点处理",
         options=["置空该单元格（保留行内其他列）", "剔除包含异常点的整行"],
         index=0,
@@ -3861,7 +4392,6 @@ def run_v1_app():
       placeholder="1-250, 600-630",
       key=f"v1_excl_rows_{dataset_key}",
   )
-
   filter_mode = st.sidebar.selectbox(
       t("filter_label"),
       options=[
@@ -3869,10 +4399,9 @@ def run_v1_app():
           "按各项目 SPEC 范围过滤",
           "按自定义范围过滤（超出设定区间屏蔽）",
       ],
-      index=1,
+      index=0,
       key=f"v1_filter_mode_{dataset_key}",
   )
-
   custom_min, custom_max = None, None
   if filter_mode == "按自定义范围过滤（超出设定区间屏蔽）":
     c_min, c_max = st.sidebar.columns(2)
@@ -4043,8 +4572,8 @@ def run_v1_app():
       )
       fh = 7.0
       fw = float(np.clip(fh * (rw / max(rh, 1e-6)), 6.5, 16.0))
-
-    px_w = int(min(1150, max(620, fw * 85)))
+    px_cap = 1800 if active_dpi >= DPI_HD else 1600
+    px_w = int(min(px_cap, max(680, fw * 110)))
     return fw, fh, px_w
 
   summary_rows = []
@@ -4068,6 +4597,12 @@ def run_v1_app():
 
   v1_color_by_batch = batch_cfg_v1["color_by_batch"]
   v1_show_batch_markers = batch_cfg_v1["show_batch_markers"]
+  v1_show_date_groups = batch_cfg_v1["show_date_groups"]
+  v1_keep_lines = batch_cfg_v1["show_all_boundary_lines"]
+  v1_shorten = batch_cfg_v1["shorten_labels"]
+  v1_px_gap = batch_cfg_v1["min_px_gap"]
+  v1_stagger = batch_cfg_v1["stagger_levels"]
+  v1_leg_pos = batch_cfg_v1["legend_position"]
 
   if len(ready_projects) > 1:
     zip_state_key = f"v1_zip_bytes_{dataset_key}"
@@ -4077,7 +4612,8 @@ def run_v1_app():
             f"{pn}:{project_bundles[pn]['fp']}:{confirmed_base_titles.get(pn, pn)}"
             for pn in ready_projects
         )
-        + f"|border={show_outer_border}|lang={lang}|cbb={v1_color_by_batch}|sbm={v1_show_batch_markers}"
+        + f"|dpi={active_dpi}|border={show_outer_border}|lang={lang}|cbb={v1_color_by_batch}|sbm={v1_show_batch_markers}"
+        + f"|sdg={v1_show_date_groups}|kl={v1_keep_lines}|sh={v1_shorten}|gap={v1_px_gap}|stg={v1_stagger}|lp={v1_leg_pos}"
     )
     if st.button(t("zip_btn_v1"), key=f"v1_prep_zip_{dataset_key}"):
       zip_buf = io.BytesIO()
@@ -4091,7 +4627,13 @@ def run_v1_app():
           zf.writestr(
               f"{safe_p}/{safe_p}_CPK.png",
               cached_capability_png(
-                  b["fp"], b, t_cap, 9.6, 7.2, show_outer_border
+                  b["fp"],
+                  b,
+                  t_cap,
+                  9.6,
+                  7.2,
+                  show_outer_border,
+                  dpi_val=active_dpi,
               ),
           )
           zf.writestr(
@@ -4107,6 +4649,7 @@ def run_v1_app():
                   False,
                   4,
                   show_outer_border,
+                  dpi_val=active_dpi,
               ),
           )
           zf.writestr(
@@ -4124,6 +4667,13 @@ def run_v1_app():
                   show_outer_border,
                   v1_color_by_batch,
                   v1_show_batch_markers,
+                  v1_keep_lines,
+                  v1_shorten,
+                  v1_px_gap,
+                  v1_stagger,
+                  v1_leg_pos,
+                  v1_show_date_groups,
+                  dpi_val=active_dpi,
               ),
           )
           zf.writestr(
@@ -4142,6 +4692,13 @@ def run_v1_app():
                   show_outer_border,
                   v1_color_by_batch,
                   v1_show_batch_markers,
+                  v1_keep_lines,
+                  v1_shorten,
+                  v1_px_gap,
+                  v1_stagger,
+                  v1_leg_pos,
+                  v1_show_date_groups,
+                  dpi_val=active_dpi,
               ),
           )
           zf.writestr(
@@ -4160,6 +4717,12 @@ def run_v1_app():
                   lang=lang,
                   color_by_batch=v1_color_by_batch,
                   show_batch_markers=v1_show_batch_markers,
+                  show_all_boundary_lines=v1_keep_lines,
+                  shorten_labels=v1_shorten,
+                  min_px_gap=v1_px_gap,
+                  stagger_levels=v1_stagger,
+                  show_date_groups=v1_show_date_groups,
+                  dpi_val=active_dpi,
               ),
           )
       st.session_state[zip_state_key] = zip_buf.getvalue()
@@ -4173,7 +4736,7 @@ def run_v1_app():
       st.download_button(
           t("zip_dl"),
           data=st.session_state[zip_state_key],
-          file_name=f"{safe_sheet}_SPC_Charts.zip",
+          file_name=f"{safe_sheet}_SPC_Charts_{active_dpi}dpi.zip",
           mime="application/zip",
           key=f"v1_dl_zip_{dataset_key}",
       )
@@ -4198,7 +4761,7 @@ def run_v1_app():
       ])
 
       with tab_cap:
-        cc1, cc2, cc3, cc4, cc5 = st.columns([1.4, 1.0, 1.0, 1.0, 1.6])
+        cc1, cc2, cc3, cc4, _ = st.columns([1.4, 1.0, 1.0, 1.0, 1.6])
         cap_w, cap_h, cap_px = render_aspect_selector(
             cc1, f"cap_{p_name}", default_idx=0
         )
@@ -4233,10 +4796,13 @@ def run_v1_app():
             cap_x_mode,
             cap_xmin,
             cap_xmax,
+            dpi_val=active_dpi,
         )
         st.image(png_cap, width=cap_px)
         render_chart_action_bar(
-            png_cap, f"{safe_prefix}_CPK.png", f"v1_cap_{dataset_key}_{p_name}"
+            png_cap,
+            f"{safe_prefix}_CPK_{active_dpi}dpi.png",
+            f"v1_cap_{dataset_key}_{p_name}",
         )
 
       with tab_box:
@@ -4259,7 +4825,6 @@ def run_v1_app():
         box_w, box_h, box_px = render_aspect_selector(
             bc5, f"box_{p_name}", default_idx=0
         )
-
         png_box = cached_box_png(
             bfp,
             b,
@@ -4271,11 +4836,12 @@ def run_v1_app():
             show_box_mean,
             box_decimals,
             show_outer_border,
+            dpi_val=active_dpi,
         )
         st.image(png_box, width=box_px)
         render_chart_action_bar(
             png_box,
-            f"{safe_prefix}_BoxPlot.png",
+            f"{safe_prefix}_BoxPlot_{active_dpi}dpi.png",
             f"v1_box_{dataset_key}_{p_name}",
         )
 
@@ -4312,7 +4878,6 @@ def run_v1_app():
         ts_w, ts_h, ts_px = render_aspect_selector(
             tc5, f"ts_{p_name}", default_idx=3
         )
-
         png_ts = cached_time_series_png(
             bfp,
             b,
@@ -4326,11 +4891,18 @@ def run_v1_app():
             show_outer_border,
             v1_color_by_batch,
             v1_show_batch_markers,
+            v1_keep_lines,
+            v1_shorten,
+            v1_px_gap,
+            v1_stagger,
+            v1_leg_pos,
+            v1_show_date_groups,
+            dpi_val=active_dpi,
         )
         st.image(png_ts, width=ts_px)
         render_chart_action_bar(
             png_ts,
-            f"{safe_prefix}_TimeSeries.png",
+            f"{safe_prefix}_TimeSeries_{active_dpi}dpi.png",
             f"v1_ts_{dataset_key}_{p_name}",
         )
 
@@ -4377,7 +4949,6 @@ def run_v1_app():
         sc_w, sc_h, sc_px = render_aspect_selector(
             sc6, f"sc_{p_name}", default_idx=3
         )
-
         png_sc = cached_scatter_series_png(
             bfp,
             b,
@@ -4392,11 +4963,18 @@ def run_v1_app():
             show_outer_border,
             v1_color_by_batch,
             v1_show_batch_markers,
+            v1_keep_lines,
+            v1_shorten,
+            v1_px_gap,
+            v1_stagger,
+            v1_leg_pos,
+            v1_show_date_groups,
+            dpi_val=active_dpi,
         )
         st.image(png_sc, width=sc_px)
         render_chart_action_bar(
             png_sc,
-            f"{safe_prefix}_ScatterSeries.png",
+            f"{safe_prefix}_ScatterSeries_{active_dpi}dpi.png",
             f"v1_sc_{dataset_key}_{p_name}",
         )
 
@@ -4432,7 +5010,6 @@ def run_v1_app():
         mean_w, mean_h, mean_px = render_aspect_selector(
             mc5, f"mean_{p_name}", default_idx=3
         )
-
         png_mean = cached_row_mean_png(
             bfp,
             b,
@@ -4447,11 +5024,17 @@ def run_v1_app():
             lang=lang,
             color_by_batch=v1_color_by_batch,
             show_batch_markers=v1_show_batch_markers,
+            show_all_boundary_lines=v1_keep_lines,
+            shorten_labels=v1_shorten,
+            min_px_gap=v1_px_gap,
+            stagger_levels=v1_stagger,
+            show_date_groups=v1_show_date_groups,
+            dpi_val=active_dpi,
         )
         st.image(png_mean, width=mean_px)
         render_chart_action_bar(
             png_mean,
-            f"{safe_prefix}_RowMean_Trend.png",
+            f"{safe_prefix}_RowMean_Trend_{active_dpi}dpi.png",
             f"v1_mean_{dataset_key}_{p_name}",
         )
 
@@ -4490,14 +5073,10 @@ def run_v1_app():
           with sub_t2:
             st.dataframe(df_removed_export, width="stretch")
         else:
-          n_valid_rows = len(b["df_clean"])
-          n_removed_rows = len(b["df_removed"])
           st.info(
-              f"当前已跳过表格渲染与 Excel 打包（有效数据 **{n_valid_rows}** 行，已过滤 **{n_removed_rows}** 行）。勾选上方复选框即可查看明细或导出 `.xlsx`。"
+              f"当前已跳过表格渲染与 Excel 打包（有效数据 **{len(b['df_clean'])}** 行，已过滤 **{len(b['df_removed'])}** 行）。勾选上方复选框即可查看明细或导出 `.xlsx`。"
               if lang == "zh"
-              else (
-                  f"Detail table rendering & Excel export skipped (**{n_valid_rows}** valid rows, **{n_removed_rows}** filtered rows). Check the box above to view or export `.xlsx`."
-              )
+              else f"Detail table rendering & Excel export skipped (**{len(b['df_clean'])}** valid rows, **{len(b['df_removed'])}** filtered rows)."
           )
 
 
@@ -4621,7 +5200,6 @@ def _v2_build_project_bundles(
     for b_lbl, pre in stage1_map.items():
       df_c_sub = pre["df_clean"].copy()
       n_cur = len(df_c_sub)
-
       if sample_range_mode == "对齐最短批次样本数（截断到 Min N）":
         keep_mask = np.arange(n_cur) < min_valid_len
       elif sample_range_mode == "自定义有效样本序号区间 (Start..End)":
@@ -4674,6 +5252,7 @@ def _v2_build_project_bundles(
 def run_v2_app():
   render_sidebar_mode_switcher("v2")
   lang = st.session_state.get("ui_lang", "zh")
+  active_dpi = get_active_dpi()
 
   def render_v2_header():
     st.markdown(
@@ -4683,7 +5262,7 @@ def run_v2_app():
         unsafe_allow_html=True,
     )
     st.title(t("app_title"))
-    st.caption("Created by xu")
+    st.caption(f"Created by xu · {active_dpi} DPI")
 
   st.sidebar.header(t("sec1_v2"))
   uploaded_files = st.sidebar.file_uploader(
@@ -4747,10 +5326,9 @@ def run_v2_app():
   )
 
   batch_entries = []
-  if (
-      batch_cfg_v2["mode_choice"] == "manual"
-      and batch_cfg_v2["manual_logic"] == "by_time_range"
-  ):
+  if batch_cfg_v2["mode_choice"] == "manual" and batch_cfg_v2[
+      "manual_logic"
+  ] in ("by_time_range", "by_time_bucket"):
     merged_for_time = pd.concat(
         [it["df_raw"] for it in raw_file_items], ignore_index=True
     ).reset_index(drop=True)
@@ -4758,10 +5336,13 @@ def run_v2_app():
     assigned_df = _assign_batches_to_df(
         merged_for_time,
         mode_choice="manual",
-        manual_logic_choice="by_time_range",
+        manual_logic_choice=batch_cfg_v2["manual_logic"],
         time_col=batch_cfg_v2["time_col"],
         time_ranges_cfg=batch_cfg_v2["time_ranges_cfg"],
         default_fallback_label="Time_Batch_1",
+        bucket_mode=batch_cfg_v2["bucket_mode"],
+        shift_start_hour=batch_cfg_v2["shift_start_hour"],
+        bucket_row_step=batch_cfg_v2["bucket_row_step"],
     )
     unique_t_batches = list(dict.fromkeys(assigned_df["_Batch_ID_"].astype(str)))
     for t_idx, b_lbl in enumerate(unique_t_batches):
@@ -4785,8 +5366,7 @@ def run_v2_app():
     grouped_order = []
     for f_idx, it in enumerate(raw_file_items):
       if batch_cfg_v2["mode_choice"] == "auto_filename":
-        b_id, _, _ = extract_batch_from_filename(it["file_name"])
-        lbl = b_id
+        lbl = extract_batch_from_filename(it["file_name"])[0]
       else:
         custom_n = batch_cfg_v2["file_custom_names"].get(
             it["file_name"], os.path.splitext(it["file_name"])[0]
@@ -4830,21 +5410,22 @@ def run_v2_app():
 
   if len(batch_entries) < 2:
     st.warning(
-        "当前批次划分后仅有 1 个批次，请调整时间范围或文件批次设置以生成至少 2 个批次进行对比。"
+        "当前批次划分后仅有 1 个批次，请调整时间粒度/范围或文件批次设置以生成至少 2 个批次进行对比。"
         if lang == "zh"
-        else (
-            "Only 1 batch formed after grouping; adjust time ranges or file"
-            " batch names to get at least 2 batches."
-        )
+        else "Only 1 batch formed after grouping; adjust time buckets/ranges or batch names."
     )
     st.stop()
 
   v2_sort_inputs = [
       {"label": b["label"], "df": b["df_raw"]} for b in batch_entries
   ]
+  v2_bucket_sig = (
+      f"{batch_cfg_v2['manual_logic']}:{batch_cfg_v2['bucket_mode']}:"
+      f"{batch_cfg_v2['shift_start_hour']}:{batch_cfg_v2['time_col']}"
+  )
   ordered_v2_slices, _ = _sort_and_adjust_batches(
       batch_items=v2_sort_inputs,
-      prefix_key=f"v2_bsort_{v2_dataset_pre_key}",
+      prefix_key=f"v2_bsort_{v2_dataset_pre_key}_{v2_bucket_sig}",
       lang=lang,
       time_anchor="min",
   )
@@ -4867,7 +5448,6 @@ def run_v2_app():
     for c in b["numeric_cols"]:
       if c not in union_numeric_cols:
         union_numeric_cols.append(c)
-
   shared_pool_cols = (
       common_numeric_cols if common_numeric_cols else union_numeric_cols
   )
@@ -4886,15 +5466,13 @@ def run_v2_app():
 
   measurement_candidates = [
       c for c in shared_pool_cols if c not in merged_spec_info["spec_cols"]
-  ]
-  if not measurement_candidates:
-    measurement_candidates = shared_pool_cols
-
+  ] or shared_pool_cols
   _, inferred_groups = infer_parameter_groups(measurement_candidates)
 
   dataset_key = (
       "||".join(f"{b['file_name']}::{b['sheet']}" for b in batch_entries)
       + f"::bmode={batch_cfg_v2['mode_choice']}:{batch_cfg_v2['manual_logic']}"
+      + f":{batch_cfg_v2['bucket_mode']}:{batch_cfg_v2['shift_start_hour']}"
   )
 
   if st.session_state.get("v2_active_dataset_key") != dataset_key:
@@ -4912,7 +5490,6 @@ def run_v2_app():
       "v2_project_groups_map", {k: list(v) for k, v in inferred_groups.items()}
   )
   available_proj_names = list(proj_map.keys())
-
   draft_default = [
       p
       for p in st.session_state.get("v2_draft_projects", [])
@@ -4951,7 +5528,6 @@ def run_v2_app():
   current_snapshot = {
       p: list(proj_map.get(p, [])) for p in current_selected_non_empty
   }
-
   if (
       current_selected_non_empty != prev_confirmed
       or current_snapshot != prev_snapshot
@@ -4960,7 +5536,6 @@ def run_v2_app():
     st.session_state["v2_selection_dirty"] = True
 
   specs_map = st.session_state.setdefault("v2_project_specs_map", {})
-
   for p_name in current_selected_non_empty:
     p_key = f"{dataset_key}::{p_name}"
     if p_key not in specs_map:
@@ -5061,9 +5636,7 @@ def run_v2_app():
       st.warning(
           f"选择已变更，请点击左侧「{t('btn_gen')}」应用。"
           if lang == "zh"
-          else (
-              f"Selection changed. Click '{t('btn_gen')}' on the left to apply."
-          )
+          else f"Selection changed. Click '{t('btn_gen')}' on the left to apply."
       )
     st.stop()
 
@@ -5072,7 +5645,6 @@ def run_v2_app():
       for p in st.session_state.get("v2_confirmed_projects", [])
       if p in available_proj_names and len(proj_map.get(p, [])) > 0
   ]
-
   if not confirmed_projects:
     render_v2_header()
     render_selection_callout(
@@ -5096,7 +5668,6 @@ def run_v2_app():
       index=0,
       key=f"v2_spike_mode_{dataset_key}",
   )
-
   spike_param_val = 15.0
   pt_min_val, pt_max_val = None, None
   if spike_mode == "智能抗差识别（偏离中位数 N 倍 MAD）":
@@ -5145,7 +5716,7 @@ def run_v2_app():
         format="%.4f",
         key=f"v2_pt_max_{dataset_key}",
     )
-    spike_action = st.sidebar.selectbox(
+    spike_action = sp_c2.selectbox(
         "异常点处理",
         options=["置空该单元格（保留行内其他列）", "剔除包含异常点的整行"],
         index=0,
@@ -5160,7 +5731,6 @@ def run_v2_app():
       placeholder="1-250, 600-630",
       key=f"v2_excl_rows_{dataset_key}",
   )
-
   filter_mode = st.sidebar.selectbox(
       t("filter_label"),
       options=[
@@ -5168,10 +5738,9 @@ def run_v2_app():
           "按各项目 SPEC 范围过滤",
           "按自定义范围过滤（超出设定区间屏蔽）",
       ],
-      index=1,
+      index=0,
       key=f"v2_filter_mode_{dataset_key}",
   )
-
   custom_min, custom_max = None, None
   if filter_mode == "按自定义范围过滤（超出设定区间屏蔽）":
     c_min, c_max = st.sidebar.columns(2)
@@ -5194,39 +5763,36 @@ def run_v2_app():
   sample_range_mode = st.sidebar.selectbox(
       t("range_align"),
       options=[
-          "全部有效样本（默认）",
+          "全量保留（各批次独立清洗）",
           "对齐最短批次样本数（截断到 Min N）",
           "自定义有效样本序号区间 (Start..End)",
       ],
       index=0,
-      key=f"v2_sample_range_mode_{dataset_key}",
+      key=f"v2_range_mode_{dataset_key}",
   )
-
-  custom_seq_start, custom_seq_end = 1, 500
+  custom_seq_start, custom_seq_end = 1, 1000000
   if sample_range_mode == "自定义有效样本序号区间 (Start..End)":
     sr1, sr2 = st.sidebar.columns(2)
     custom_seq_start = int(
         sr1.number_input(
-            "Start",
+            "Start N",
             min_value=1,
             value=1,
-            step=10,
+            step=1,
             key=f"v2_seq_start_{dataset_key}",
         )
     )
     custom_seq_end = int(
         sr2.number_input(
-            "End",
-            min_value=1,
-            value=500,
-            step=50,
+            "End N",
+            min_value=custom_seq_start,
+            value=5000,
+            step=100,
             key=f"v2_seq_end_{dataset_key}",
         )
     )
-    if custom_seq_start > custom_seq_end:
-      st.sidebar.error("Start must be <= End.")
-      st.stop()
 
+  batch_labels_all = [b["label"] for b in batch_entries]
   st.sidebar.markdown("---")
   with st.sidebar.expander(
       "西格玛 / CPK 波动校准" if lang == "zh" else "Sigma / CPK Tuning",
@@ -5240,7 +5806,7 @@ def run_v2_app():
     )
     sigma_target_batch = st.selectbox(
         "校准作用批次" if lang == "zh" else "Target Batch",
-        options=["全部对比批次"] + [b["label"] for b in batch_entries],
+        options=["全部对比批次"] + batch_labels_all,
         index=0,
         key=f"v2_sig_batch_{dataset_key}",
     )
@@ -5288,7 +5854,7 @@ def run_v2_app():
       specs_map=specs_map,
       dataset_key=dataset_key,
       spike_mode=spike_mode,
-      spike_param_val=spike_param_val,
+      spike_param_val=float(spike_param_val),
       spike_action=spike_action,
       pt_min_val=pt_min_val,
       pt_max_val=pt_max_val,
@@ -5302,10 +5868,10 @@ def run_v2_app():
       enable_sigma_tuning=enable_sigma_tuning,
       sigma_target_proj=sigma_target_proj,
       sigma_target_batch=sigma_target_batch,
-      center_align_pct=center_align_pct,
+      center_align_pct=int(center_align_pct),
       tuning_mode=tuning_mode,
       manual_target_sigma=manual_target_sigma,
-      target_cpk_goal=target_cpk_goal,
+      target_cpk_goal=float(target_cpk_goal),
   )
 
   if not bundles_by_project:
@@ -5313,11 +5879,10 @@ def run_v2_app():
     st.stop()
 
   ready_projects = list(bundles_by_project.keys())
-  batch_labels_all = tuple(b["label"] for b in batch_entries)
   render_v2_header()
 
-  top_bar1, top_bar2 = st.columns([4.4, 1.0])
-  with top_bar1:
+  top_title_col, top_border_col = st.columns([4.4, 1.0])
+  with top_title_col:
     _render_flat_group_names_panel(
         ready_projects=ready_projects,
         confirmed_dict=confirmed_v2_base_titles,
@@ -5326,7 +5891,7 @@ def run_v2_app():
         dataset_key=dataset_key,
         lang=lang,
     )
-  with top_bar2:
+  with top_border_col:
     show_outer_border = st.checkbox(
         t("border_chk"), value=True, key=f"v2_show_border_{dataset_key}"
     )
@@ -5337,366 +5902,276 @@ def run_v2_app():
       val = str(st.session_state.get(dk, "")).strip()
       confirmed_v2_base_titles[p_name] = val if val else p_name
 
-  cmp_rows = []
-  for p_name in ready_projects:
-    for b_lbl in batch_labels_all:
-      b = bundles_by_project[p_name].get(b_lbl)
-      if b is None:
-        continue
-      cmp_rows.append({
-          "Group" if lang == "en" else "项目组": p_name,
-          "Batch" if lang == "en" else "批次": b_lbl,
-          "Valid Rows" if lang == "en" else "有效行数": len(b["df_clean"]),
-          "Sample N" if lang == "en" else "总样本 N": b["total_n"],
-          "Masked" if lang == "en" else "屏蔽单点": b["masked_cells"],
-          "LSL": b["lsl"],
-          "Target": b["target"],
-          "USL": b["usl"],
-          "Mean" if lang == "en" else "均值": round(b["sample_mean"], 4),
-          "StDev(Wi)" if lang == "en" else "组内σ": round(b["std_within"], 5),
-          "CPK": round(b["cpk"], 2) if np.isfinite(b["cpk"]) else None,
-          "PPK": round(b["ppk"], 2) if np.isfinite(b["ppk"]) else None,
-          "Obs PPM" if lang == "en" else "实测PPM": round(b["obs_total"], 1),
-      })
-
-  st.dataframe(pd.DataFrame(cmp_rows), width="stretch", hide_index=True)
+  def get_v2_project_titles(p_name):
+    base_n = (
+        str(confirmed_v2_base_titles.get(p_name, p_name)).strip() or p_name
+    )
+    return _build_v2_titles_from_base(base_n, lang=lang)
 
   v2_color_by_batch = batch_cfg_v2["color_by_batch"]
 
-  v2_zip_state_key = f"v2_zip_bytes_{dataset_key}"
-  v2_zip_sig_key = f"v2_zip_sig_{dataset_key}"
-  v2_cur_zip_sig = (
+  zip_state_key = f"v2_zip_bytes_{dataset_key}"
+  zip_sig_key = f"v2_zip_sig_{dataset_key}"
+  cur_zip_sig = (
       "|".join(
-          f"{pn}:{','.join(bundles_by_project[pn][bl]['fp'] for bl in bundles_by_project[pn])}:{confirmed_v2_base_titles.get(pn, pn)}"
+          f"{pn}:{confirmed_v2_base_titles.get(pn, pn)}:"
+          + ",".join(
+              f"{lbl}={bundles_by_project[pn][lbl]['fp']}"
+              for lbl in batch_labels_all
+              if lbl in bundles_by_project[pn]
+          )
           for pn in ready_projects
       )
-      + f"|border={show_outer_border}|lang={lang}|cbb={v2_color_by_batch}"
+      + f"|dpi={active_dpi}|border={show_outer_border}|lang={lang}|cbb={v2_color_by_batch}"
   )
   if st.button(t("zip_btn_v2"), key=f"v2_prep_zip_{dataset_key}"):
     zip_buf = io.BytesIO()
     with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
       for p_name in ready_projects:
+        p_batch_dict = bundles_by_project[p_name]
+        t_cmp, t_hist, t_trend, _, _ = get_v2_project_titles(p_name)
         safe_p = re.sub(r'[\\/*?:"<>|]', "_", p_name)
-        base_n = (
-            str(confirmed_v2_base_titles.get(p_name, p_name)).strip() or p_name
-        )
-        t_cmp, t_hist_z, _, t_cap_pref, _ = _build_v2_titles_from_base(
-            base_n, lang=lang
-        )
         zf.writestr(
-            f"{safe_p}/{safe_p}_Compare.png",
+            f"{safe_p}/{safe_p}_MultiBatch_CPK.png",
             cached_v2_multi_batch_comparison_png(
-                batch_labels_all,
-                bundles_by_project[p_name],
+                tuple(batch_labels_all),
+                p_batch_dict,
                 t_cmp,
                 show_outer_border,
                 lang=lang,
                 color_by_batch=v2_color_by_batch,
+                dpi_val=active_dpi,
             ),
         )
         zf.writestr(
-            f"{safe_p}/{safe_p}_Histogram.png",
+            f"{safe_p}/{safe_p}_Grouped_Histogram.png",
             cached_v2_grouped_histogram_png(
-                batch_labels_all,
-                bundles_by_project[p_name],
-                t_hist_z,
-                22,
+                tuple(batch_labels_all),
+                p_batch_dict,
+                t_hist,
+                30,
                 "Count",
                 True,
                 True,
                 show_outer_border,
-                "Auto",
-                None,
-                None,
                 lang=lang,
                 color_by_batch=v2_color_by_batch,
+                dpi_val=active_dpi,
             ),
         )
-        for b_lbl, b_obj in bundles_by_project[p_name].items():
-          safe_b = re.sub(r'[\\/*?:"<>|]', "_", b_lbl)
-          zf.writestr(
-              f"{safe_p}/{safe_b}/{safe_p}_{safe_b}_CPK.png",
-              cached_capability_png(
-                  b_obj["fp"],
-                  b_obj,
-                  f"{t_cap_pref} [{b_lbl}]",
-                  9.6,
-                  7.2,
-                  show_outer_border,
-              ),
-          )
-    st.session_state[v2_zip_state_key] = zip_buf.getvalue()
-    st.session_state[v2_zip_sig_key] = v2_cur_zip_sig
+        zf.writestr(
+            f"{safe_p}/{safe_p}_MeanTrend_Comparison.png",
+            cached_v2_multi_batch_mean_trend_png(
+                tuple(batch_labels_all),
+                p_batch_dict,
+                t_trend,
+                show_outer_border,
+                lang=lang,
+                color_by_batch=v2_color_by_batch,
+                dpi_val=active_dpi,
+            ),
+        )
+    st.session_state[zip_state_key] = zip_buf.getvalue()
+    st.session_state[zip_sig_key] = cur_zip_sig
 
   if (
-      st.session_state.get(v2_zip_state_key)
-      and st.session_state.get(v2_zip_sig_key) == v2_cur_zip_sig
+      st.session_state.get(zip_state_key)
+      and st.session_state.get(zip_sig_key) == cur_zip_sig
   ):
     st.download_button(
         t("zip_dl"),
-        data=st.session_state[v2_zip_state_key],
-        file_name="v2.0_MultiBatch_SPC_Charts.zip",
+        data=st.session_state[zip_state_key],
+        file_name=f"MultiBatch_Comparison_Charts_{active_dpi}dpi.zip",
         mime="application/zip",
         key=f"v2_dl_zip_{dataset_key}",
     )
 
-  proj_tabs = st.tabs([f"{p_name}" for p_name in ready_projects])
+  proj_tabs = st.tabs(ready_projects)
   for p_tab, p_name in zip(proj_tabs, ready_projects):
     with p_tab:
-      p_batch_map = bundles_by_project[p_name]
-      available_b_labels = [
-          lbl for lbl in batch_labels_all if lbl in p_batch_map
+      p_batch_dict = bundles_by_project[p_name]
+      active_labels = [
+          lbl for lbl in batch_labels_all if lbl in p_batch_dict
       ]
-      safe_p = re.sub(r'[\\/*?:"<>|]', "_", p_name)
-      base_n = (
-          str(confirmed_v2_base_titles.get(p_name, p_name)).strip() or p_name
+      t_cmp, t_hist, t_trend, t_cap_base, t_box_base = get_v2_project_titles(
+          p_name
       )
-      t_cmp, t_hist, t_mean_title, t_cap_prefix, t_box_prefix = (
-          _build_v2_titles_from_base(base_n, lang=lang)
+      safe_prefix = re.sub(r'[\\/*?:"<>|]', "_", p_name)
+
+      kpi_rows = []
+      for lbl in active_labels:
+        b = p_batch_dict[lbl]
+        kpi_rows.append({
+            "Batch" if lang == "en" else "批次": lbl,
+            "Valid Rows" if lang == "en" else "有效行数": len(b["df_clean"]),
+            "Sample N" if lang == "en" else "总样本 N": b["total_n"],
+            "Masked Pts" if lang == "en" else "屏蔽单点": b["masked_cells"],
+            "Mean" if lang == "en" else "均值": round(b["sample_mean"], 4),
+            "StDev(Wi)" if lang == "en" else "组内σ": round(b["std_within"], 5),
+            "StDev(Ov)" if lang == "en" else "整体σ": round(b["std_overall"], 5),
+            "CPK": round(b["cpk"], 2) if np.isfinite(b["cpk"]) else None,
+            "PPK": round(b["ppk"], 2) if np.isfinite(b["ppk"]) else None,
+            "Total PPM": round(b["obs_total"], 1),
+        })
+      st.dataframe(pd.DataFrame(kpi_rows), width="stretch", hide_index=True)
+
+      v2_t_cmp, v2_t_single, v2_t_data = st.tabs(
+          [t("v2_tab_cmp"), t("v2_tab_single"), t("v2_tab_data")]
       )
 
-      all_concat_p = np.concatenate(
-          [p_batch_map[lbl]["all_valid_vals"] for lbl in available_b_labels]
-      )
-      p_d_xmin, p_d_xmax = float(np.min(all_concat_p)), float(
-          np.max(all_concat_p)
-      )
-
-      sub_cmp, sub_single, sub_data = st.tabs([
-          t("v2_tab_cmp"),
-          t("v2_tab_single"),
-          t("v2_tab_data"),
-      ])
-
-      with sub_cmp:
+      with v2_t_cmp:
         png_cmp = cached_v2_multi_batch_comparison_png(
-            batch_labels_all,
-            p_batch_map,
+            tuple(active_labels),
+            p_batch_dict,
             t_cmp,
             show_outer_border,
             lang=lang,
             color_by_batch=v2_color_by_batch,
+            dpi_val=active_dpi,
         )
-        st.image(png_cmp, width=980)
+        st.image(png_cmp, width="stretch")
         render_chart_action_bar(
             png_cmp,
-            f"{safe_p}_MultiBatch_Compare.png",
+            f"{safe_prefix}_MultiBatch_CPK_{active_dpi}dpi.png",
             f"v2_cmp_{dataset_key}_{p_name}",
         )
 
         st.markdown("---")
-        hc1, hc2, hc3, hc4 = st.columns([1.3, 1.1, 1.2, 1.2])
+        hc1, hc2, hc3, hc4, hc5 = st.columns([1.2, 1.3, 1.0, 1.0, 1.1])
         hist_bins = hc1.slider(
             "Bins",
-            min_value=8,
-            max_value=60,
-            value=22,
-            step=1,
+            min_value=10,
+            max_value=80,
+            value=30,
             key=f"v2_hbins_{dataset_key}_{p_name}",
         )
-        hist_y_metric = hc2.selectbox(
-            "Y-Axis",
+        hist_y = hc2.selectbox(
+            "Y Metric",
             options=["Count", "Density"],
             index=0,
-            key=f"v2_hym_{dataset_key}_{p_name}",
+            key=f"v2_hy_{dataset_key}_{p_name}",
         )
-        show_fit_line = hc3.checkbox(
-            "Normal Fit" if lang == "en" else "叠加正态拟合线",
+        hist_fit = hc3.checkbox(
+            "Normal Fit",
             value=True,
             key=f"v2_hfit_{dataset_key}_{p_name}",
         )
-        show_h_spec = hc4.checkbox(
-            "SPEC Lines" if lang == "en" else "显示规格线",
+        hist_spec = hc4.checkbox(
+            "SPEC Lines",
             value=True,
             key=f"v2_hspec_{dataset_key}_{p_name}",
         )
-
-        hx1, hx2, hx3, _ = st.columns([1.2, 1.1, 1.1, 2.0])
-        hist_x_mode = hx1.selectbox(
+        hist_x_mode = hc5.selectbox(
             "X-Axis",
             options=["Auto", "Manual"],
             index=0,
             key=f"v2_hx_{dataset_key}_{p_name}",
         )
-        hist_xmin, hist_xmax = None, None
+        all_v_concat = np.concatenate(
+            [p_batch_dict[l]["all_valid_vals"] for l in active_labels]
+        )
+        h_xmin, h_xmax = None, None
         if hist_x_mode == "Manual":
-          hist_xmin = hx2.number_input(
-              "X-Min",
-              value=round(p_d_xmin, 4),
+          hx1, hx2, _ = st.columns([1.2, 1.2, 3.6])
+          h_xmin = hx1.number_input(
+              "Hist X-Min",
+              value=round(float(np.min(all_v_concat)), 4),
               format="%.4f",
               key=f"v2_hxmin_{dataset_key}_{p_name}",
           )
-          hist_xmax = hx3.number_input(
-              "X-Max",
-              value=round(p_d_xmax, 4),
+          h_xmax = hx2.number_input(
+              "Hist X-Max",
+              value=round(float(np.max(all_v_concat)), 4),
               format="%.4f",
               key=f"v2_hxmax_{dataset_key}_{p_name}",
           )
-
         png_hist = cached_v2_grouped_histogram_png(
-            batch_labels_all,
-            p_batch_map,
+            tuple(active_labels),
+            p_batch_dict,
             t_hist,
             hist_bins,
-            hist_y_metric,
-            show_fit_line,
-            show_h_spec,
+            hist_y,
+            hist_fit,
+            hist_spec,
             show_outer_border,
             hist_x_mode,
-            hist_xmin,
-            hist_xmax,
+            h_xmin,
+            h_xmax,
             lang=lang,
             color_by_batch=v2_color_by_batch,
+            dpi_val=active_dpi,
         )
-        st.image(png_hist, width=980)
+        st.image(png_hist, width="stretch")
         render_chart_action_bar(
             png_hist,
-            f"{safe_p}_Grouped_Histogram.png",
+            f"{safe_prefix}_Grouped_Histogram_{active_dpi}dpi.png",
             f"v2_hist_{dataset_key}_{p_name}",
         )
 
         st.markdown("---")
-        png_mt = cached_v2_multi_batch_mean_trend_png(
-            batch_labels_all,
-            p_batch_map,
-            t_mean_title,
+        png_trend = cached_v2_multi_batch_mean_trend_png(
+            tuple(active_labels),
+            p_batch_dict,
+            t_trend,
             show_outer_border,
             lang=lang,
             color_by_batch=v2_color_by_batch,
+            dpi_val=active_dpi,
         )
-        st.image(png_mt, width=1020)
+        st.image(png_trend, width="stretch")
         render_chart_action_bar(
-            png_mt,
-            f"{safe_p}_MultiBatch_MeanTrend.png",
-            f"v2_mt_{dataset_key}_{p_name}",
+            png_trend,
+            f"{safe_prefix}_MeanTrend_Comparison_{active_dpi}dpi.png",
+            f"v2_trend_{dataset_key}_{p_name}",
         )
 
-      with sub_single:
-        batch_tabs = st.tabs(available_b_labels)
-        for b_tab, chosen_b_lbl in zip(batch_tabs, available_b_labels):
-          with b_tab:
-            b_cur = p_batch_map[chosen_b_lbl]
-            b_cur_fp = b_cur["fp"]
-            safe_b = re.sub(r'[\\/*?:"<>|]', "_", chosen_b_lbl)
-            cur_all_v = b_cur["all_valid_vals"]
+      with v2_t_single:
+        chosen_batch_lbl = st.selectbox(
+            "Select Batch" if lang == "en" else "选择批次",
+            options=active_labels,
+            key=f"v2_single_sel_{dataset_key}_{p_name}",
+        )
+        b_single = p_batch_dict[chosen_batch_lbl]
+        safe_b = re.sub(r'[\\/*?:"<>|]', "_", chosen_batch_lbl)
+        s_col1, s_col2 = st.columns(2)
+        with s_col1:
+          png_s_cap = cached_capability_png(
+              b_single["fp"],
+              b_single,
+              f"{chosen_batch_lbl} - {t_cap_base}",
+              9.6,
+              7.2,
+              show_outer_border,
+              dpi_val=active_dpi,
+          )
+          st.image(png_s_cap, width="stretch")
+          render_chart_action_bar(
+              png_s_cap,
+              f"{safe_prefix}_{safe_b}_CPK_{active_dpi}dpi.png",
+              f"v2_scap_{dataset_key}_{p_name}_{chosen_batch_lbl}",
+          )
+        with s_col2:
+          png_s_box = cached_box_png(
+              b_single["fp"],
+              b_single,
+              f"{chosen_batch_lbl} - {t_box_base}",
+              9.6,
+              7.2,
+              False,
+              False,
+              False,
+              4,
+              show_outer_border,
+              dpi_val=active_dpi,
+          )
+          st.image(png_s_box, width="stretch")
+          render_chart_action_bar(
+              png_s_box,
+              f"{safe_prefix}_{safe_b}_BoxPlot_{active_dpi}dpi.png",
+              f"v2_sbox_{dataset_key}_{p_name}_{chosen_batch_lbl}",
+          )
 
-            meta_txt = (
-                f"N={b_cur['total_n']} · μ={b_cur['sample_mean']:.4f} ·"
-                f" σ(Wi)={b_cur['std_within']:.5f} · CPK={b_cur['cpk']:.2f}"
-                if lang == "zh"
-                else (
-                    f"N={b_cur['total_n']} · Mean={b_cur['sample_mean']:.4f} ·"
-                    f" σ(Wi)={b_cur['std_within']:.5f} ·"
-                    f" CPK={b_cur['cpk']:.2f}"
-                )
-            )
-            st.markdown(
-                f'<div class="v2-section-bar">'
-                f'<span class="v2-section-title">{chosen_b_lbl}</span>'
-                f'<span class="v2-section-meta">{meta_txt}</span>'
-                f"</div>",
-                unsafe_allow_html=True,
-            )
-
-            sc_left, sc_right = st.columns(2, gap="large")
-
-            with sc_left:
-              st.markdown(
-                  f"**{'过程能力报告 (Capability)' if lang == 'zh' else 'Process Capability'}**"
-              )
-              bcx1, bcx2, bcx3 = st.columns([1.2, 1.0, 1.0])
-              bcap_x_mode = bcx1.selectbox(
-                  "X-Axis",
-                  options=["Auto", "Manual"],
-                  index=0,
-                  key=f"v2_bcap_x_{dataset_key}_{p_name}_{chosen_b_lbl}",
-              )
-              bcap_xmin, bcap_xmax = None, None
-              if bcap_x_mode == "Manual":
-                bcap_xmin = bcx2.number_input(
-                    "X-Min",
-                    value=round(float(np.min(cur_all_v)), 4),
-                    format="%.4f",
-                    key=f"v2_bcap_xmin_{dataset_key}_{p_name}_{chosen_b_lbl}",
-                )
-                bcap_xmax = bcx3.number_input(
-                    "X-Max",
-                    value=round(float(np.max(cur_all_v)), 4),
-                    format="%.4f",
-                    key=f"v2_bcap_xmax_{dataset_key}_{p_name}_{chosen_b_lbl}",
-                )
-              else:
-                bcx2.markdown(
-                    "<div style='height:38px;'></div>", unsafe_allow_html=True
-                )
-                bcx3.markdown(
-                    "<div style='height:38px;'></div>", unsafe_allow_html=True
-                )
-
-              png_b_cap = cached_capability_png(
-                  b_cur_fp,
-                  b_cur,
-                  f"{t_cap_prefix} [{chosen_b_lbl}]",
-                  9.6,
-                  6.8,
-                  show_outer_border,
-                  bcap_x_mode,
-                  bcap_xmin,
-                  bcap_xmax,
-              )
-              st.image(png_b_cap, use_container_width=True)
-              render_chart_action_bar(
-                  png_b_cap,
-                  f"{safe_p}_{safe_b}_CPK.png",
-                  f"v2_bcap_{dataset_key}_{p_name}_{chosen_b_lbl}",
-              )
-
-            with sc_right:
-              st.markdown(
-                  f"**{'多通道箱线图 (Box Plot)' if lang == 'zh' else 'Channel Box Plot'}**"
-              )
-              bo1, bo2, bo3, bo4 = st.columns([1.0, 1.0, 1.1, 0.9])
-              b_med = bo1.checkbox(
-                  "Median",
-                  value=False,
-                  key=f"v2_bmed_{dataset_key}_{p_name}_{chosen_b_lbl}",
-              )
-              b_mean = bo2.checkbox(
-                  "Mean",
-                  value=False,
-                  key=f"v2_bmean_{dataset_key}_{p_name}_{chosen_b_lbl}",
-              )
-              b_out = bo3.checkbox(
-                  "Outliers",
-                  value=False,
-                  key=f"v2_bout_{dataset_key}_{p_name}_{chosen_b_lbl}",
-              )
-              b_dec = bo4.selectbox(
-                  "Dec",
-                  options=[2, 3, 4],
-                  index=1,
-                  key=f"v2_bdec_{dataset_key}_{p_name}_{chosen_b_lbl}",
-              )
-              png_b_box = cached_box_png(
-                  b_cur_fp,
-                  b_cur,
-                  f"{t_box_prefix} [{chosen_b_lbl}]",
-                  9.6,
-                  6.8,
-                  b_out,
-                  b_med,
-                  b_mean,
-                  b_dec,
-                  show_outer_border,
-              )
-              st.image(png_b_box, use_container_width=True)
-              render_chart_action_bar(
-                  png_b_box,
-                  f"{safe_p}_{safe_b}_BoxPlot.png",
-                  f"v2_bbox_{dataset_key}_{p_name}_{chosen_b_lbl}",
-              )
-
-      with sub_data:
+      with v2_t_data:
         load_v2_data = st.checkbox(
             t("load_data_chk"),
             value=False,
@@ -5705,52 +6180,46 @@ def run_v2_app():
         if load_v2_data:
           excel_buf = io.BytesIO()
           with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
-            pd.DataFrame(cmp_rows).to_excel(
-                writer, sheet_name="Comparison_Summary", index=False
+            pd.DataFrame(kpi_rows).to_excel(
+                writer, sheet_name="Summary_KPI", index=False
             )
-            for b_lbl in available_b_labels:
-              df_exp = p_batch_map[b_lbl]["df_clean"].drop(
+            for lbl in active_labels:
+              sh_name = re.sub(r'[\\/*?:\[\]]', "_", str(lbl))[:31]
+              df_exp = p_batch_dict[lbl]["df_clean"].drop(
                   columns=["_Row_Mean_"], errors="ignore"
               )
-              sh_n = re.sub(r'[\\/*?:\[\]]', "_", b_lbl)[:31]
-              df_exp.to_excel(writer, sheet_name=sh_n, index=False)
+              df_exp.to_excel(writer, sheet_name=sh_name, index=False)
           excel_buf.seek(0)
           st.download_button(
               t("dl_btn"),
               data=excel_buf,
-              file_name=f"{safe_p}_MultiBatch_Comparison.xlsx",
+              file_name=f"{safe_prefix}_MultiBatch_Comparison.xlsx",
               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
               key=f"v2_dl_xlsx_{dataset_key}_{p_name}",
           )
-          b_sub_tabs = st.tabs(available_b_labels)
-          for bt_ui, b_lbl in zip(b_sub_tabs, available_b_labels):
-            with bt_ui:
-              st.dataframe(
-                  p_batch_map[b_lbl]["df_clean"].drop(
-                      columns=["_Row_Mean_"], errors="ignore"
-                  ),
-                  width="stretch",
-              )
+          for lbl in active_labels:
+            st.markdown(f"**{lbl}**")
+            st.dataframe(
+                p_batch_dict[lbl]["df_clean"].drop(
+                    columns=["_Row_Mean_"], errors="ignore"
+                ),
+                width="stretch",
+            )
         else:
-          total_valid_all = sum(
-              len(p_batch_map[bl]["df_clean"]) for bl in available_b_labels
+          total_v2_rows = sum(
+              len(p_batch_dict[lbl]["df_clean"]) for lbl in active_labels
           )
           st.info(
-              f"当前已跳过多批次表格渲染与 Excel 打包（共 **{len(available_b_labels)}** 个批次、合计 **{total_valid_all}** 行有效数据）。勾选上方复选框即可查看或导出。"
+              f"当前已跳过多批次明细表格渲染与 Excel 打包（合计有效 **{total_v2_rows}** 行）。勾选上方复选框即可查看或导出。"
               if lang == "zh"
-              else (
-                  f"Multi-batch table rendering & Excel export skipped (**{len(available_b_labels)}** batches, **{total_valid_all}** valid rows). Check above to view or export."
-              )
+              else f"Multi-batch detail tables & Excel export skipped (**{total_v2_rows}** valid rows)."
           )
 
 
-# ==================== 主程序路由 ====================
-mode = st.session_state.get("app_mode", "home")
-if mode == "home":
-  render_landing_page()
-elif mode == "v1":
+# ==================== 主入口分发 ====================
+if st.session_state.get("app_mode") == "v1":
   run_v1_app()
-elif mode == "v2":
+elif st.session_state.get("app_mode") == "v2":
   run_v2_app()
 else:
   render_landing_page()
